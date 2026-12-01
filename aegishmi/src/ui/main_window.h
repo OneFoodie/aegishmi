@@ -2,6 +2,7 @@
 
 #include "core/language_manager.h"
 #include "core/station_config.h"
+#include "service/discovery_service.h" // 发现式入网（按钮 + 结果列表）
 
 #include <QMainWindow> // 主窗口基类
 #include <QHash>
@@ -23,6 +24,7 @@ class QComboBox;
 class QCheckBox;
 class QDoubleSpinBox;
 class QListWidget;
+class QProgressDialog;
 class QTableWidget;
 class QTabWidget;
 class QTimer;
@@ -92,8 +94,13 @@ private slots:
     void onTestRunningChanged(bool running);                        // 测试开始/结束
     void switchUser();                                              // 切换登录用户
     void toggleWaveformCapture();                                   // 捕获/保存原始波形
-    void runDailyCheck();                                           // 通道日常点检
+    void runDailyCheck();                                           // 通道日常点检（异步）
+    void onSampleWindowReady(quint64 captureId, int channel,
+                             const QVector<qint16>& samples);       // 异步采样完成
+    void onSampleWindowFailed(quint64 captureId, const QString& reason); // 异步采样失败
     void onHexLoggingToggled(bool enabled);                         // 报文诊断开关
+    void discoverDevices();                                         // 发现设备（扫描 + 批量入网）
+    void onDiscoveryFinished(int found, bool canceled);             // 扫描结束
 
 private:
     void buildUi();                        // 组装页签
@@ -110,6 +117,7 @@ private:
     void updateStatsLabel();                // 刷新统计文本（每秒一次）
     void refreshLinkHealth();               // 刷新链路健康面板（每秒一次）
     void refreshDeviceList();               // 重建设备列表
+    void showDiscoveryResults();            // 展示扫描结果并批量加入清单
     void updateDeviceItem(const QString& id);                 // 更新列表项状态
     void populateLinkCombo(const QString& id);                // 设备 -> 链路下拉
     void applySpecToControls(const QString& id);              // 选中设备/链路 -> 表单
@@ -121,6 +129,17 @@ private:
     void applyChannelLimits(service::DeviceService* device); // 波形叠加通道阈值
     void resetCapture();                   // 清空波形捕获缓冲
     bool saveCaptureCsv();                 // 把捕获缓冲写成 CSV
+    void requestNextDailyCheck();          // 推进日常点检的下一通道
+    void finishDailyCheck();               // 汇总并展示日常点检结果
+
+    // ---- 日常点检状态机（异步采样，禁止阻塞 UI）----
+    bool dailyCheckRunning_ = false;
+    QString dailyCheckDeviceId_;
+    QVector<int> dailyCheckChannels_;
+    int dailyCheckIndex_ = 0;
+    QStringList dailyCheckLines_;
+    bool dailyCheckAllPass_ = true;
+    quint64 dailyCheckCaptureId_ = 0;
 
     security::AuthService* auth_ = nullptr;             // 当前登录用户（不持有生命周期）
     storage::SystemRepository* systemRepository_ = nullptr; // 审计/报警存储（不持有生命周期）
@@ -147,6 +166,11 @@ private:
     int alarmTabIndex_ = -1;                            // 报警页签下标
 
     service::DeviceManager* manager_ = nullptr; // 多设备管理器
+    // ---- 发现式入网（扫描期间的结果缓存与进度条）----
+    service::DiscoveryService* discovery_ = nullptr;
+    QProgressDialog* discoveryProgress_ = nullptr;
+    QVector<service::DiscoveryResult> discoveryResults_;
+    bool discoveryRunning_ = false;
     QString currentDeviceId_;                   // 当前选中设备
     QString currentLinkId_;                     // 当前选中链路（空=主链路）
     storage::TestRepository* repository_ = nullptr; // SQLite 仓储
@@ -171,6 +195,7 @@ private:
     QPushButton* switchUserButton_ = nullptr; // 切换用户
     QPushButton* helpButton_ = nullptr;       // 快速上手（首次启动也会自动弹出）
     QListWidget* deviceList_ = nullptr;  // 设备列表（多设备并发）
+    QPushButton* discoverButton_ = nullptr; // 发现设备（扫描网段/串口并加入清单）
     QComboBox* linkCombo_ = nullptr;     // 链路选择（EQ-06 多链路）
     QComboBox* languageCombo_ = nullptr; // 界面语言（SY-06）
     QComboBox* protocolCombo_ = nullptr; // 协议选择：自定义 / Modbus TCP / Modbus RTU / OPC UA / SCPI
@@ -181,6 +206,7 @@ private:
     QLineEdit* scpiQueryEdit_ = nullptr;    // SCPI 周期查询命令
     QSpinBox* scpiPollSpin_ = nullptr;      // SCPI 轮询周期（ms）
     QDoubleSpinBox* scpiScaleSpin_ = nullptr; // SCPI 读数换算系数
+    QLineEdit* optionsEdit_ = nullptr;        // 新协议的专属参数（JSON）
     QPushButton* connectButton_ = nullptr;
     QPushButton* captureButton_ = nullptr; // 捕获原始波形
     QPushButton* checkButton_ = nullptr;   // 日常点检

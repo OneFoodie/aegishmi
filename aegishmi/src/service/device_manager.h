@@ -3,12 +3,18 @@
 #include "core/device_config.h" // 每台设备的通道配置
 #include "service/device_summary.h" // 1 秒摘要
 
+#include <QHash>
+#include <QJsonObject>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
 #include <cstdint>
+
+class QThread;
+class QTimer;
+class QFileSystemWatcher;
 
 namespace aegis::test {
 class ITestDevice;
@@ -40,6 +46,9 @@ struct LinkSpec {
     double scpiScale = 1.0;
     // SCPI 传输：tcp（默认）/ visa / usbtmc。后两者需厂商驱动，未接入时链路不可用。
     QString scpiTransport = QStringLiteral("tcp");
+    // 协议专属参数（MQTT topic、EIP 标签、IEC104 IOA、SECS SV 等）。
+    // 统一的 options 对象避免为每种协议增加十几个 LinkSpec 字段。
+    QJsonObject options;
 
     bool isMain() const
     {
@@ -74,6 +83,7 @@ struct DeviceSpec {
     int scpiPollMs = 100;               // SCPI 轮询周期
     double scpiScale = 1.0;             // 仪器单位 → 通道单位（V→mV 填 1000）
     QString scpiTransport = QStringLiteral("tcp"); // tcp / visa / usbtmc
+    QJsonObject options;                // 单链路模式的协议专属参数
     QVector<LinkSpec> links;            // 空 = 按上面的单链路字段合成一条主链路
 };
 
@@ -115,9 +125,18 @@ public:
     ~DeviceManager() override;
 
     // 读取设备清单。path 为空时按默认搜索顺序查找；找不到则使用内置的 1 台默认设备。
+    // path 可以是 fleet.json 文件，也可以是 fleet.d 目录（目录下每个 *.json 一台设备）。
     bool loadFleet(const QString& path = QString(), QString* error = nullptr);
 
-    // 按默认顺序查找 fleet 配置：AEGIS_FLEET_CONFIG → exe/configs/devices/fleet.json → 源码目录。
+    // 热加载：重新读取已加载的清单，按设备 id 做增/改/删 diff。
+    // 未变化的设备（原文 JSON 一致）不断开、不重建；解析失败时保留旧配置并返回 false。
+    bool reloadFleet(QString* error = nullptr);
+
+    // 当前清单路径（文件或目录）；未加载成功时为空。
+    QString fleetPath() const { return fleetPath_; }
+
+    // 按默认顺序查找 fleet 配置：
+    //   AEGIS_FLEET_CONFIG → exe/configs/devices/fleet.d → 源码目录，最后回落到 fleet.json。
     static QString defaultFleetPath();
 
     // 添加一台设备（测试/动态配置用）。id 重复时返回 false。
@@ -166,6 +185,10 @@ signals:
     void deviceSummaryReady(const QString& id, const aegis::service::DeviceSummary& summary);
     // 设备清单加载完成（界面据此刷新列表）。
     void fleetLoaded();
+    // connectAll 的错峰连接进度：已完成（成功+失败）/ 总数 / 失败数。
+    void connectProgress(int done, int total, int failed);
+    // 一次 connectAll 调度结束（所有链路都已有结果或超时）。
+    void connectAllFinished(int total, int failed);
 
 private:
     struct LinkEntry {
@@ -177,16 +200,58 @@ private:
         core::DeviceConfig config;
         QVector<LinkEntry> links;
         aegis::test::ITestDevice* router = nullptr;
+        QJsonObject raw; // 清单原文（热加载 diff 用，原文一致视为未变化）
+    };
+
+    // 从清单解析出的一台设备（spec + 原始 JSON）。
+    struct FleetDevice {
+        DeviceSpec spec;
+        QJsonObject raw;
     };
 
     Entry* find(const QString& id);
     const Entry* find(const QString& id) const;
     static LinkEntry* findLink(Entry* entry, const QString& linkId);
     static const LinkEntry* findLink(const Entry* entry, const QString& linkId);
+    static LinkEntry* findLinkById(Entry* entry, const QString& linkId);
     static void applySpec(DeviceService* service, const LinkSpec& spec);
     static core::DeviceConfig loadDeviceConfig(const QString& path);
+    static bool sameLink(const LinkSpec& a, const LinkSpec& b);
+
+    // 清单读取与热加载。
+    bool readFleet(const QString& path, QVector<FleetDevice>* devices, QString* error) const;
+    LinkEntry makeLinkEntry(const QString& deviceId, const LinkSpec& spec,
+                            const core::DeviceConfig& config);
+    void removeEntry(Entry& entry);
+    void applyDeviceUpdate(Entry* entry, const DeviceSpec& spec);
+    void watchFleet(const QString& path);
+    void scheduleReload();
+
+    // connectAll 的错峰调度：并发上限 8，50~80ms 抖动逐个补位。
+    struct ConnectJob {
+        QString deviceId;
+        QString linkId;
+        LinkSpec spec;
+    };
+    void pumpConnectQueue();
+    void startConnectJob(const ConnectJob& job);
+    void finishConnectJob(const QString& key, int token, bool ok);
+    void onLinkConnectionChanged(const QString& id, const QString& linkId, bool connected);
+    static QString connectKey(const QString& id, const QString& linkId);
 
     QVector<Entry> entries_;
+
+    QTimer* connectTimer_ = nullptr;   // 错峰补位定时器（单次触发）
+    QVector<ConnectJob> connectQueue_;
+    QHash<QString, int> connectInFlight_; // key → 本次调度的 token
+    int nextConnectToken_ = 1;
+    int connectTotal_ = 0;
+    int connectDone_ = 0;
+    int connectFailed_ = 0;
+
+    QString fleetPath_;                        // 当前清单（文件或 fleet.d 目录）
+    QFileSystemWatcher* watcher_ = nullptr;    // 清单变更监听
+    QTimer* reloadTimer_ = nullptr;            // 变更去抖（500ms）
 };
 
 } // namespace aegis::service

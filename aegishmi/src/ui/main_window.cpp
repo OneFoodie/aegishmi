@@ -26,12 +26,15 @@
 
 #include <QAbstractAnimation>
 #include <QAbstractItemView>
+#include <QAbstractSocket>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDebug> // qInfo：把界面日志同步写文件
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFile>
@@ -42,11 +45,17 @@
 #include <QGraphicsOpacityEffect>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QHostAddress>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QNetworkInterface>
 #include <QPlainTextEdit>
+#include <QProgressDialog>
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -72,6 +81,69 @@ namespace {
 
 // 波形横轴窗口长度（秒）。
 constexpr double kWindowSeconds = 3.0;
+
+// 协议下拉索引 → fleet.json 的 protocol 字符串。
+// 集中在这里，避免连接/回显两处三元表达式各自维护。
+QString protocolKeyFromIndex(int index)
+{
+    switch (index) {
+    case 1: return QStringLiteral("modbusTcp");
+    case 2: return QStringLiteral("modbusRtu");
+    case 3: return QStringLiteral("opcUa");
+    case 4: return QStringLiteral("scpi");
+    case 5: return QStringLiteral("ethernetIp");
+    case 6: return QStringLiteral("mqtt");
+    case 7: return QStringLiteral("iec104");
+    case 8: return QStringLiteral("dnp3");
+    case 9: return QStringLiteral("secsGem");
+    case 10: return QStringLiteral("discovery");
+    default: return QStringLiteral("custom");
+    }
+}
+
+int protocolIndexFromKey(const QString& key)
+{
+    if (key == QLatin1String("modbusTcp")) return 1;
+    if (key == QLatin1String("modbusRtu")) return 2;
+    if (key == QLatin1String("opcUa")) return 3;
+    if (key == QLatin1String("scpi")) return 4;
+    if (key == QLatin1String("ethernetIp") || key == QLatin1String("eip")) return 5;
+    if (key == QLatin1String("mqtt")) return 6;
+    if (key == QLatin1String("iec104")) return 7;
+    if (key == QLatin1String("dnp3")) return 8;
+    if (key == QLatin1String("secsGem") || key == QLatin1String("secs")) return 9;
+    if (key == QLatin1String("discovery") || key == QLatin1String("profinet")
+        || key == QLatin1String("ethercat"))
+        return 10;
+    return 0;
+}
+
+int defaultPortForIndex(int index)
+{
+    switch (index) {
+    case 1: return 5020;
+    case 3: return 4840;
+    case 4: return 5025;
+    case 5: return 44818;
+    case 6: return 1883;
+    case 7: return 2404;
+    case 8: return 20000;
+    case 9: return 5000;
+    case 10: return 0;
+    default: return 9527;
+    }
+}
+
+bool protocolUsesPort(int index)
+{
+    return index == 0 || index == 1 || index == 4 || index == 5
+        || index == 6 || index == 7 || index == 8 || index == 9;
+}
+
+bool protocolUsesOptions(int index)
+{
+    return index >= 5;
+}
 
 } // namespace
 
@@ -101,6 +173,31 @@ MainWindow::MainWindow(security::AuthService* auth,
     manager_ = new service::DeviceManager(this);
     QString fleetError;
     manager_->loadFleet(QString(), &fleetError);
+
+    // 1.1) 发现式入网：只读扫描网段/串口，结果实例化后写入 fleet.d 并热加载。
+    discovery_ = new service::DiscoveryService(this);
+    connect(discovery_, &service::DiscoveryService::resultReady, this,
+            [this](const service::DiscoveryResult& result) {
+                discoveryResults_.append(result);
+                appendLog(QStringLiteral("发现设备：%1 %2:%3 %4")
+                              .arg(result.protocol, result.host)
+                              .arg(result.port)
+                              .arg(result.model));
+                if (discoveryProgress_ != nullptr) {
+                    discoveryProgress_->setLabelText(
+                        QStringLiteral("正在发现设备… 已发现 %1 台")
+                            .arg(discoveryResults_.size()));
+                }
+            });
+    connect(discovery_, &service::DiscoveryService::progress, this,
+            [this](int done, int total) {
+                if (discoveryProgress_ == nullptr)
+                    return;
+                discoveryProgress_->setMaximum(total);
+                discoveryProgress_->setValue(done);
+            });
+    connect(discovery_, &service::DiscoveryService::finished, this,
+            &MainWindow::onDiscoveryFinished);
 
     // 2) 打开测试记录数据库。放在用户数据目录，避免程序目录没有写权限。
     repository_ = new storage::TestRepository();
@@ -144,6 +241,9 @@ MainWindow::MainWindow(security::AuthService* auth,
             this, &MainWindow::onDeviceConnectionChanged);
     connect(manager_, &service::DeviceManager::deviceLog,
             this, &MainWindow::onDeviceLog);
+    // 清单热加载/发现入网后刷新设备列表，保持界面与文件一致。
+    connect(manager_, &service::DeviceManager::fleetLoaded,
+            this, &MainWindow::refreshDeviceList);
     connect(testPage_, &TestPage::runningChanged,
             this, &MainWindow::onTestRunningChanged);
 
@@ -821,7 +921,16 @@ QWidget* MainWindow::createMonitorPage()
     // ---- 设备列表（多设备并发）：选中哪台就显示哪台的波形/统计 ----
     deviceListLabel_ = new QLabel(QStringLiteral("设备列表"));
     deviceListLabel_->setProperty("role", QStringLiteral("section"));
-    left->addWidget(deviceListLabel_);
+    auto* deviceHeaderRow = new QHBoxLayout();
+    deviceHeaderRow->addWidget(deviceListLabel_);
+    deviceHeaderRow->addStretch(1);
+    discoverButton_ = makeButton(QStringLiteral("发现设备"));
+    discoverButton_->setToolTip(QStringLiteral(
+        "只读扫描本网段常见工业协议（自定义/Modbus/SCPI/MQTT/OPC UA/EtherNet-IP）与串口，\n"
+        "勾选结果后写入 fleet.d 并热加载，无需手工填地址"));
+    deviceHeaderRow->addWidget(discoverButton_);
+    left->addLayout(deviceHeaderRow);
+    connect(discoverButton_, &QPushButton::clicked, this, &MainWindow::discoverDevices);
     deviceList_ = new QListWidget();
     deviceList_->setMinimumHeight(96);
     deviceList_->setMaximumHeight(120);
@@ -876,6 +985,8 @@ QWidget* MainWindow::createMonitorPage()
     protocolCombo_->addItem(QStringLiteral("Modbus RTU (串口)"), 2);
     protocolCombo_->addItem(QStringLiteral("OPC UA"), 3);
     protocolCombo_->addItem(QStringLiteral("SCPI 仪器 (TCP)"), 4);
+    protocolCombo_->addItem(QStringLiteral("EtherNet/IP (CIP)"), 5);
+    protocolCombo_->addItem(QStringLiteral("MQTT 3.1.1"), 6);
 
     hostEdit_ = new QLineEdit(QStringLiteral("127.0.0.1"));
     portSpin_ = new QSpinBox();
@@ -912,6 +1023,15 @@ QWidget* MainWindow::createMonitorPage()
     scpiPollSpin_->setEnabled(false);
     scpiScaleSpin_->setEnabled(false);
 
+    // 新协议专属参数：统一用 JSON 承载（EIP 标签、MQTT topic、IEC104 IOA、SECS SV…）。
+    optionsEdit_ = new QLineEdit();
+    optionsEdit_->setPlaceholderText(QStringLiteral("{\"pollMs\":100}"));
+    optionsEdit_->setToolTip(QStringLiteral(
+        "协议专属参数，JSON 对象。示例："
+        "MQTT {\"dataTopic\":\"aegis/data\",\"cmdTopic\":\"aegis/cmd\"}；"
+        "EtherNet/IP {\"pollMs\":100,\"tags\":[\"CH0\",\"CH1\"]}。"));
+    optionsEdit_->setEnabled(false);
+
     // 每个参数都带悬停说明：现场人员不查文档也能判断该填什么。
     protocolCombo_->setToolTip(QStringLiteral(
         "通信协议。切换后端口会按协议给默认值；连接期间不可修改。"));
@@ -936,6 +1056,7 @@ QWidget* MainWindow::createMonitorPage()
     form->addRow(QStringLiteral("查询命令"), scpiQueryEdit_);
     form->addRow(QStringLiteral("轮询周期"), scpiPollSpin_);
     form->addRow(QStringLiteral("读数系数"), scpiScaleSpin_);
+    form->addRow(QStringLiteral("协议参数(JSON)"), optionsEdit_);
     left->addLayout(form);
 
     // 切换协议时调整控件可用性与默认值。
@@ -944,15 +1065,15 @@ QWidget* MainWindow::createMonitorPage()
         const bool modbus = (type == 1 || type == 2);
         const bool rtu = type == 2;
         const bool opcua = type == 3;
+        const bool scpi = type == 4;
 
         unitSpin_->setEnabled(modbus);
         baudCombo_->setEnabled(rtu);
-        portSpin_->setEnabled(type == 0 || type == 1 || type == 4);
-
-        const bool scpi = (type == 4);
+        portSpin_->setEnabled(protocolUsesPort(type));
         scpiQueryEdit_->setEnabled(scpi);
         scpiPollSpin_->setEnabled(scpi);
         scpiScaleSpin_->setEnabled(scpi);
+        optionsEdit_->setEnabled(protocolUsesOptions(type));
 
         if (opcua) {
             hostEdit_->setPlaceholderText(QStringLiteral("opc.tcp://127.0.0.1:4840"));
@@ -965,9 +1086,13 @@ QWidget* MainWindow::createMonitorPage()
                 hostEdit_->setText(QStringLiteral("127.0.0.1"));
         }
 
-        if (!rtu && (portSpin_->value() == 9527 || portSpin_->value() == 5020
-                     || portSpin_->value() == 5025))
-            portSpin_->setValue(type == 1 ? 5020 : type == 4 ? 5025 : 9527);
+        // 只有当前端口还是某个协议的默认值时才跟着切换，避免覆盖用户手填端口。
+        const int port = portSpin_->value();
+        const bool isProtocolDefault = port == 9527 || port == 5020 || port == 5025
+            || port == 44818 || port == 1883 || port == 2404
+            || port == 20000 || port == 5000;
+        if (!rtu && isProtocolDefault)
+            portSpin_->setValue(defaultPortForIndex(type));
     });
 
     // ---- 操作与状态：连接按钮是主操作，状态用颜色胶囊表达 ----
@@ -1115,22 +1240,14 @@ void MainWindow::toggleConnection()
     }
 
     const int type = protocolCombo_->currentData().toInt();
-    const QString modeName = type == 0 ? QStringLiteral("自定义协议")
-                            : type == 1 ? QStringLiteral("Modbus TCP")
-                            : type == 2 ? QStringLiteral("Modbus RTU")
-                            : type == 3 ? QStringLiteral("OPC UA")
-                                        : QStringLiteral("SCPI 仪器");
+    const QString modeName = protocolCombo_->currentText();
 
     // 用界面上的参数覆盖选中链路的参数，再交给管理器按协议分发。
     const QString linkId = currentLinkId_.isEmpty() ? manager_->mainLinkId(currentDeviceId_)
                                                     : currentLinkId_;
     service::LinkSpec link = manager_->linkSpec(currentDeviceId_, linkId);
     link.id = linkId;
-    link.protocol = type == 0 ? QStringLiteral("custom")
-                  : type == 1 ? QStringLiteral("modbusTcp")
-                  : type == 2 ? QStringLiteral("modbusRtu")
-                  : type == 3 ? QStringLiteral("opcUa")
-                              : QStringLiteral("scpi");
+    link.protocol = protocolKeyFromIndex(type);
     if (type == 3) {
         link.endpoint = hostEdit_->text().trimmed();
     } else {
@@ -1142,6 +1259,24 @@ void MainWindow::toggleConnection()
             link.scpiQuery = scpiQueryEdit_->text().trimmed();
             link.scpiPollMs = scpiPollSpin_->value();
             link.scpiScale = scpiScaleSpin_->value();
+        }
+    }
+
+    // 新协议的专属参数走 JSON；解析失败直接中止，避免带着半截配置去连接。
+    if (protocolUsesOptions(type)) {
+        const QString text = optionsEdit_->text().trimmed();
+        if (text.isEmpty()) {
+            link.options = QJsonObject();
+        } else {
+            QJsonParseError error{};
+            const QJsonDocument document =
+                QJsonDocument::fromJson(text.toUtf8(), &error);
+            if (error.error != QJsonParseError::NoError || !document.isObject()) {
+                appendLog(QStringLiteral("协议参数不是合法 JSON 对象：%1")
+                              .arg(error.errorString()));
+                return;
+            }
+            link.options = document.object();
         }
     }
 
@@ -1312,13 +1447,10 @@ void MainWindow::populateLinkCombo(const QString& id)
 void MainWindow::applySpecToControls(const QString& id)
 {
     const service::LinkSpec spec = manager_->linkSpec(id, currentLinkId_);
-    const int type = spec.protocol == QLatin1String("modbusTcp") ? 1
-                   : spec.protocol == QLatin1String("modbusRtu") ? 2
-                   : spec.protocol == QLatin1String("opcUa") ? 3
-                   : spec.protocol == QLatin1String("scpi") ? 4
-                                                             : 0;
+    const int type = protocolIndexFromKey(spec.protocol);
 
-    protocolCombo_->setCurrentIndex(type);
+    const int comboIndex = protocolCombo_->findData(type);
+    protocolCombo_->setCurrentIndex(comboIndex >= 0 ? comboIndex : 0);
     if (type == 3) {
         hostEdit_->setText(spec.endpoint.isEmpty()
                                ? QStringLiteral("opc.tcp://%1:%2").arg(spec.host).arg(spec.port)
@@ -1332,17 +1464,22 @@ void MainWindow::applySpecToControls(const QString& id)
     scpiQueryEdit_->setText(spec.scpiQuery);
     scpiPollSpin_->setValue(spec.scpiPollMs);
     scpiScaleSpin_->setValue(spec.scpiScale);
+    optionsEdit_->setText(spec.options.isEmpty()
+                              ? QString()
+                              : QString::fromUtf8(
+                                    QJsonDocument(spec.options).toJson(QJsonDocument::Compact)));
 
     const service::DeviceService* device = manager_->link(id, currentLinkId_);
     const bool connected = device != nullptr && device->isConnected();
     hostEdit_->setEnabled(!connected);
-    portSpin_->setEnabled(!connected && (type == 0 || type == 1 || type == 4));
+    portSpin_->setEnabled(!connected && protocolUsesPort(type));
     protocolCombo_->setEnabled(!connected);
     unitSpin_->setEnabled(!connected && (type == 1 || type == 2));
     baudCombo_->setEnabled(!connected && type == 2);
     scpiQueryEdit_->setEnabled(!connected && type == 4);
     scpiPollSpin_->setEnabled(!connected && type == 4);
     scpiScaleSpin_->setEnabled(!connected && type == 4);
+    optionsEdit_->setEnabled(!connected && protocolUsesOptions(type));
 }
 
 void MainWindow::onDeviceSelected(int row)
@@ -1365,7 +1502,26 @@ void MainWindow::onDeviceSelected(int row)
         return;
     }
 
+    // 切换设备前终止未完成的日常点检，避免结果落到新设备上。
+    if (dailyCheckRunning_) {
+        if (service::DeviceService* previous = currentDevice())
+            previous->cancelSampleWindow(dailyCheckCaptureId_);
+        dailyCheckRunning_ = false;
+        dailyCheckCaptureId_ = 0;
+        if (checkButton_ != nullptr) {
+            checkButton_->setEnabled(true);
+            checkButton_->setText(QStringLiteral("日常点检"));
+        }
+    }
+
     currentDeviceId_ = id;
+    // 日常点检使用异步采样信号；设备切换后重新绑定到新的主链路。
+    if (service::DeviceService* main = manager_->device(id)) {
+        connect(main, &service::DeviceService::sampleWindowReady,
+                this, &MainWindow::onSampleWindowReady, Qt::UniqueConnection);
+        connect(main, &service::DeviceService::sampleWindowFailed,
+                this, &MainWindow::onSampleWindowFailed, Qt::UniqueConnection);
+    }
     populateLinkCombo(id);
     applySpecToControls(id);
 
@@ -1428,6 +1584,12 @@ void MainWindow::applyRolePermissions()
         connectButton_->setEnabled(operate);
         connectButton_->setToolTip(operate ? QString()
                                            : QStringLiteral("观察员仅可查看，不能连接设备"));
+    }
+    if (discoverButton_ != nullptr) {
+        discoverButton_->setEnabled(operate);
+        discoverButton_->setToolTip(operate ? QStringLiteral(
+                                          "只读扫描本网段常见工业协议与串口，勾选后写入 fleet.d")
+                                            : QStringLiteral("观察员仅可查看，不能发现/添加设备"));
     }
     if (testPage_ != nullptr)
         testPage_->setOperationAllowed(operate);
@@ -1635,9 +1797,17 @@ void MainWindow::toggleWaveformCapture()
     appendLog(QStringLiteral("开始捕获原始波形（最多 20 秒）"));
 }
 
-// 日常点检：对配置了 check 的通道采一段窗口，比较金样值与容差。
+// 日常点检：对配置了 check 的通道逐个异步采一段窗口，比较金样值与容差。
+// 采样在链路 worker 内计时，UI 线程只处理回调，不再被 500ms 窗口阻塞。
 void MainWindow::runDailyCheck()
 {
+    if (dailyCheckRunning_)
+        return;
+    if (testPage_ != nullptr && testPage_->isRunning()) {
+        appendLog(QStringLiteral("测试执行中，不能做日常点检"));
+        return;
+    }
+
     service::DeviceService* device = currentDevice();
     if (device == nullptr || !device->isConnected()) {
         appendLog(QStringLiteral("请先连接设备再做日常点检"));
@@ -1645,39 +1815,13 @@ void MainWindow::runDailyCheck()
     }
 
     const core::DeviceConfig& config = device->config();
-    QStringList lines;
-    bool anyChecked = false;
-    bool allPass = true;
-
+    dailyCheckChannels_.clear();
     for (int ch = 0; ch < config.channelCount; ++ch) {
-        const core::DeviceChannel& channel = config.channels.at(ch);
-        if (!channel.hasCheck)
-            continue;
-
-        anyChecked = true;
-        const std::vector<std::int16_t> samples = device->sampleWindow(ch, 500);
-        if (samples.empty()) {
-            lines << QStringLiteral("%1：无数据").arg(config.channelName(ch));
-            allPass = false;
-            continue;
-        }
-
-        double sum = 0.0;
-        for (std::int16_t value : samples)
-            sum += value;
-        const double average = sum / static_cast<double>(samples.size());
-        const bool pass =
-            std::abs(average - channel.checkValue) <= channel.checkTolerance;
-        allPass = allPass && pass;
-        lines << QStringLiteral("%1：实测 %2，参考 %3 ± %4 → %5")
-                     .arg(config.channelName(ch))
-                     .arg(average, 0, 'f', 1)
-                     .arg(channel.checkValue, 0, 'f', 1)
-                     .arg(channel.checkTolerance, 0, 'f', 1)
-                     .arg(pass ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+        if (config.channels.at(ch).hasCheck)
+            dailyCheckChannels_.append(ch);
     }
 
-    if (!anyChecked) {
+    if (dailyCheckChannels_.isEmpty()) {
         QMessageBox::information(
             this, QStringLiteral("日常点检"),
             QStringLiteral("当前设备未配置点检通道。\n"
@@ -1686,17 +1830,147 @@ void MainWindow::runDailyCheck()
         return;
     }
 
-    const QString detail = lines.join(QLatin1Char('\n'));
+    dailyCheckRunning_ = true;
+    dailyCheckDeviceId_ = currentDeviceId_;
+    dailyCheckIndex_ = 0;
+    dailyCheckLines_.clear();
+    dailyCheckAllPass_ = true;
+    dailyCheckCaptureId_ = 0;
+    if (checkButton_ != nullptr)
+        checkButton_->setEnabled(false);
+
+    requestNextDailyCheck();
+}
+
+void MainWindow::requestNextDailyCheck()
+{
+    if (!dailyCheckRunning_)
+        return;
+
+    service::DeviceService* device = currentDevice();
+    if (device == nullptr || currentDeviceId_ != dailyCheckDeviceId_) {
+        dailyCheckRunning_ = false;
+        dailyCheckCaptureId_ = 0;
+        if (checkButton_ != nullptr) {
+            checkButton_->setEnabled(true);
+            checkButton_->setText(QStringLiteral("日常点检"));
+        }
+        return;
+    }
+
+    if (dailyCheckIndex_ >= dailyCheckChannels_.size()) {
+        finishDailyCheck();
+        return;
+    }
+
+    const int ch = dailyCheckChannels_.at(dailyCheckIndex_);
+    if (checkButton_ != nullptr) {
+        checkButton_->setText(QStringLiteral("点检中 %1/%2")
+                                  .arg(dailyCheckIndex_ + 1)
+                                  .arg(dailyCheckChannels_.size()));
+    }
+
+    dailyCheckCaptureId_ = device->requestSampleWindow(ch, 500);
+    if (dailyCheckCaptureId_ == 0) {
+        dailyCheckLines_ << QStringLiteral("%1：无数据")
+                                .arg(device->config().channelName(ch));
+        dailyCheckAllPass_ = false;
+        ++dailyCheckIndex_;
+        requestNextDailyCheck();
+    }
+}
+
+void MainWindow::onSampleWindowReady(quint64 captureId, int channel,
+                                     const QVector<qint16>& samples)
+{
+    if (!dailyCheckRunning_ || captureId != dailyCheckCaptureId_)
+        return;
+
+    service::DeviceService* device = currentDevice();
+    if (device == nullptr || currentDeviceId_ != dailyCheckDeviceId_) {
+        dailyCheckRunning_ = false;
+        dailyCheckCaptureId_ = 0;
+        if (checkButton_ != nullptr) {
+            checkButton_->setEnabled(true);
+            checkButton_->setText(QStringLiteral("日常点检"));
+        }
+        return;
+    }
+
+    dailyCheckCaptureId_ = 0;
+    const core::DeviceConfig& config = device->config();
+    if (channel < 0 || channel >= config.channelCount) {
+        ++dailyCheckIndex_;
+        requestNextDailyCheck();
+        return;
+    }
+    const core::DeviceChannel& check = config.channels.at(channel);
+
+    if (samples.isEmpty()) {
+        dailyCheckLines_ << QStringLiteral("%1：无数据").arg(config.channelName(channel));
+        dailyCheckAllPass_ = false;
+    } else {
+        double sum = 0.0;
+        for (const qint16 value : samples)
+            sum += value;
+        const double average = sum / static_cast<double>(samples.size());
+        const bool pass = std::abs(average - check.checkValue) <= check.checkTolerance;
+        dailyCheckAllPass_ = dailyCheckAllPass_ && pass;
+        dailyCheckLines_ << QStringLiteral("%1：实测 %2，参考 %3 ± %4 → %5")
+                                .arg(config.channelName(channel))
+                                .arg(average, 0, 'f', 1)
+                                .arg(check.checkValue, 0, 'f', 1)
+                                .arg(check.checkTolerance, 0, 'f', 1)
+                                .arg(pass ? QStringLiteral("PASS") : QStringLiteral("FAIL"));
+    }
+
+    ++dailyCheckIndex_;
+    requestNextDailyCheck();
+}
+
+void MainWindow::onSampleWindowFailed(quint64 captureId, const QString& reason)
+{
+    if (!dailyCheckRunning_ || captureId != dailyCheckCaptureId_)
+        return;
+
+    dailyCheckCaptureId_ = 0;
+    service::DeviceService* device = currentDevice();
+    const int ch = dailyCheckIndex_ < dailyCheckChannels_.size()
+                       ? dailyCheckChannels_.at(dailyCheckIndex_)
+                       : -1;
+    dailyCheckLines_ << QStringLiteral("%1：%2")
+                            .arg(ch >= 0 && device != nullptr
+                                     ? device->config().channelName(ch)
+                                     : QStringLiteral("通道"))
+                            .arg(reason.isEmpty() ? QStringLiteral("无数据") : reason);
+    dailyCheckAllPass_ = false;
+    ++dailyCheckIndex_;
+    requestNextDailyCheck();
+}
+
+void MainWindow::finishDailyCheck()
+{
+    dailyCheckRunning_ = false;
+    dailyCheckCaptureId_ = 0;
+    if (checkButton_ != nullptr) {
+        checkButton_->setEnabled(true);
+        checkButton_->setText(QStringLiteral("日常点检"));
+    }
+
+    const QString detail = dailyCheckLines_.join(QLatin1Char('\n'));
+    if (detail.isEmpty())
+        return;
+
     QMessageBox::information(this, QStringLiteral("日常点检"),
-                             detail + (allPass ? QStringLiteral("\n\n结论：PASS")
-                                               : QStringLiteral("\n\n结论：FAIL")));
+                             detail + (dailyCheckAllPass_ ? QStringLiteral("\n\n结论：PASS")
+                                                          : QStringLiteral("\n\n结论：FAIL")));
     appendLog(QStringLiteral("日常点检 %1：%2")
-                  .arg(allPass ? QStringLiteral("PASS") : QStringLiteral("FAIL"),
+                  .arg(dailyCheckAllPass_ ? QStringLiteral("PASS") : QStringLiteral("FAIL"),
                        QString(detail).replace(QLatin1Char('\n'),
                                                QStringLiteral(" | "))));
     if (auth_ != nullptr) {
         auth_->audit(QStringLiteral("日常点检"), stationConfig_.stationId,
-                     allPass ? QStringLiteral("通过") : QStringLiteral("失败"), detail);
+                     dailyCheckAllPass_ ? QStringLiteral("通过") : QStringLiteral("失败"), detail);
     }
 }
 
@@ -1708,6 +1982,238 @@ void MainWindow::onHexLoggingToggled(bool enabled)
         device->setHexLogging(enabled);
     appendLog(enabled ? QStringLiteral("报文诊断已开启（日志显示收发 HEX）")
                       : QStringLiteral("报文诊断已关闭"));
+}
+
+// =============================================================================
+// discoverDevices：发现设备入口
+//
+// 1) 取本机 IPv4 的 /24 网段（无网卡时退回 127.0.0.1）；
+// 2) 对常见工业协议端口 + 本机串口生成只读探测目标；
+// 3) QProgressDialog 展示进度、可取消；结果在 onDiscoveryFinished 中确认。
+// 探测只读取设备身份（ListIdentity / FC43 / *IDN? / retained 消息），不写设备。
+// =============================================================================
+void MainWindow::discoverDevices()
+{
+    if (discovery_ == nullptr || discoveryRunning_)
+        return;
+    if (auth_ == nullptr || !auth_->can(security::Permission::Operate)) {
+        appendLog(QStringLiteral("当前用户无操作权限（观察员只读）"));
+        return;
+    }
+
+    QString prefix;
+    for (const QNetworkInterface& iface : QNetworkInterface::allInterfaces()) {
+        const QNetworkInterface::InterfaceFlags flags = iface.flags();
+        if (!(flags & QNetworkInterface::IsUp) || (flags & QNetworkInterface::IsLoopBack))
+            continue;
+        for (const QNetworkAddressEntry& entry : iface.addressEntries()) {
+            const QHostAddress address = entry.ip();
+            if (address.protocol() != QAbstractSocket::IPv4Protocol || address.isLoopback())
+                continue;
+            const quint32 value = address.toIPv4Address();
+            if (value == 0)
+                continue;
+            prefix = QStringLiteral("%1.%2.%3.")
+                         .arg((value >> 24) & 0xFF)
+                         .arg((value >> 16) & 0xFF)
+                         .arg((value >> 8) & 0xFF);
+            break;
+        }
+        if (!prefix.isEmpty())
+            break;
+    }
+
+    struct ProtocolPort {
+        const char* protocol;
+        quint16 port;
+    };
+    static const ProtocolPort kPorts[] = {
+        {"custom", 9527},     {"modbusTcp", 502},  {"scpi", 5025},
+        {"mqtt", 1883},       {"opcUa", 4840},     {"ethernetIp", 44818},
+    };
+
+    QVector<service::DiscoveryTarget> targets;
+    if (!prefix.isEmpty()) {
+        for (const ProtocolPort& item : kPorts) {
+            for (int host = 1; host <= 254; ++host) {
+                service::DiscoveryTarget target;
+                target.protocol = QString::fromLatin1(item.protocol);
+                target.host = prefix + QString::number(host);
+                target.port = item.port;
+                targets.append(target);
+            }
+        }
+    } else {
+        for (const ProtocolPort& item : kPorts) {
+            service::DiscoveryTarget target;
+            target.protocol = QString::fromLatin1(item.protocol);
+            target.host = QStringLiteral("127.0.0.1");
+            target.port = item.port;
+            targets.append(target);
+        }
+    }
+    targets.append(service::DiscoveryService::serialTargets());
+
+    const QString scope = prefix.isEmpty()
+        ? QStringLiteral("127.0.0.1")
+        : prefix + QStringLiteral("1-254");
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("发现设备"),
+        QStringLiteral("将只读探测 %1 上的常见工业协议端口与本机串口（共 %2 个目标）。\n"
+                       "探测只读取设备身份，不会写入设备。是否继续？")
+            .arg(scope)
+            .arg(targets.size()),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+    if (answer != QMessageBox::Yes)
+        return;
+
+    discoveryResults_.clear();
+    discoveryRunning_ = true;
+
+    discoveryProgress_ = new QProgressDialog(
+        QStringLiteral("正在发现设备…"), QStringLiteral("取消"), 0, targets.size(), this);
+    discoveryProgress_->setWindowTitle(QStringLiteral("发现设备"));
+    discoveryProgress_->setWindowModality(Qt::WindowModal);
+    discoveryProgress_->setMinimumDuration(0);
+    discoveryProgress_->setAutoClose(false);
+    connect(discoveryProgress_, &QProgressDialog::canceled,
+            discovery_, &service::DiscoveryService::cancel);
+
+    appendLog(QStringLiteral("开始发现设备：%1 个目标").arg(targets.size()));
+    discovery_->scan(targets);
+}
+
+void MainWindow::onDiscoveryFinished(int found, bool canceled)
+{
+    discoveryRunning_ = false;
+    if (discoveryProgress_ != nullptr) {
+        discoveryProgress_->close();
+        discoveryProgress_->deleteLater();
+        discoveryProgress_ = nullptr;
+    }
+
+    appendLog(QStringLiteral("发现结束：%1 台%2")
+                  .arg(found)
+                  .arg(canceled ? QStringLiteral("（已取消，显示部分结果）") : QString()));
+
+    if (discoveryResults_.isEmpty()) {
+        QMessageBox::information(
+            this, QStringLiteral("发现设备"),
+            canceled ? QStringLiteral("已取消扫描，未发现设备。")
+                     : QStringLiteral("本网段未发现可识别的设备。"));
+        return;
+    }
+    showDiscoveryResults();
+}
+
+// 结果确认框：勾选要入网的设备，写入 fleet.d 并热加载。
+void MainWindow::showDiscoveryResults()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("发现设备"));
+    dialog.resize(680, 420);
+
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* hint = new QLabel(
+        QStringLiteral("共发现 %1 台设备。勾选后写入设备清单，可立即在左侧列表连接：")
+            .arg(discoveryResults_.size()),
+        &dialog);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    auto* list = new QListWidget(&dialog);
+    for (int i = 0; i < discoveryResults_.size(); ++i) {
+        const service::DiscoveryResult& result = discoveryResults_.at(i);
+        const service::DeviceSpec spec = service::DiscoveryService::makeSpec(result);
+        const bool exists = manager_->contains(spec.id);
+        const QString text =
+            QStringLiteral("%1  %2:%3    %4 %5  置信度 %6")
+                .arg(result.protocol, result.host)
+                .arg(result.port)
+                .arg(result.model)
+                .arg(result.serial)
+                .arg(QString::number(result.confidence, 'f', 2));
+        auto* item = new QListWidgetItem(exists ? text + QStringLiteral("  [已存在]") : text,
+                                         list);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(exists ? Qt::Unchecked : Qt::Checked);
+        item->setData(Qt::UserRole, i);
+    }
+    layout->addWidget(list, 1);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel,
+                                         &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("添加勾选设备"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    // 清单目录：当前清单本身就是 fleet.d 目录时直接写入并热加载；
+    // 旧的单文件 fleet.json 模式不覆盖用户文件，只把设备加入本次会话。
+    const QString fleetPath = manager_->fleetPath();
+    const bool directoryMode = !fleetPath.isEmpty() && QFileInfo(fleetPath).isDir();
+    const QString fleetDir = directoryMode
+        ? fleetPath
+        : QCoreApplication::applicationDirPath()
+              + QStringLiteral("/configs/devices/fleet.d");
+
+    int added = 0;
+    QStringList failures;
+    for (int row = 0; row < list->count(); ++row) {
+        const QListWidgetItem* item = list->item(row);
+        if (item->checkState() != Qt::Checked)
+            continue;
+
+        const service::DiscoveryResult& result =
+            discoveryResults_.at(item->data(Qt::UserRole).toInt());
+        const service::DeviceSpec spec = service::DiscoveryService::makeSpec(result);
+        if (manager_->contains(spec.id))
+            continue;
+
+        if (directoryMode) {
+            QString error;
+            if (!service::DiscoveryService::writeFleetDevice(fleetDir, spec, &error)) {
+                failures.append(QStringLiteral("%1：%2").arg(spec.id, error));
+                continue;
+            }
+        } else if (!manager_->addDevice(spec, core::DeviceConfig::loadActive())) {
+            failures.append(spec.id);
+            continue;
+        }
+
+        ++added;
+        appendLog(QStringLiteral("已加入设备：%1（%2 %3:%4）")
+                      .arg(spec.id, spec.protocol, spec.host)
+                      .arg(spec.port));
+    }
+
+    if (directoryMode && added > 0) {
+        QString error;
+        if (!manager_->reloadFleet(&error))
+            appendLog(QStringLiteral("设备清单热加载失败：%1").arg(error));
+    }
+
+    refreshDeviceList();
+
+    QString summary = QStringLiteral("已加入 %1 台设备").arg(added);
+    if (!directoryMode && added > 0)
+        summary += QStringLiteral("（当前为单文件清单模式，仅本次运行有效）");
+    if (!failures.isEmpty())
+        summary += QStringLiteral("；失败 %1 项：%2").arg(failures.size())
+                       .arg(failures.join(QStringLiteral("，")));
+    appendLog(summary);
+
+    if (added > 0) {
+        QMessageBox::information(
+            this, QStringLiteral("发现设备"),
+            summary + QStringLiteral("。\n可在左侧列表选择设备后点击“连接”。"));
+    } else if (!failures.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("发现设备"), summary);
+    }
 }
 
 // =============================================================================

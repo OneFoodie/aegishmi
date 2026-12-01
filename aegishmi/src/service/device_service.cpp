@@ -1,12 +1,21 @@
 #include "service/device_service.h"
 
+#include "infra/eip_client.h"        // EtherNet/IP CIP 显式报文
 #include "infra/modbus_rtu_client.h" // Modbus RTU 主站
 #include "infra/modbus_tcp_client.h" // Modbus TCP 主站
+#include "infra/mqtt_client.h"       // MQTT 3.1.1 客户端
 #include "infra/opcua_client.h"      // OPC UA 客户端
 #include "infra/scpi_client.h"       // SCPI 仪器客户端（TCP）
 #include "infra/tcp_transport.h"     // 需要完整类型才能 new 和连接信号
+#include "protocol/eip_cip.h"         // EtherNet/IP 数据类型常量
+#include "protocol/frame_codec.h"     // 自定义帧编解码（心跳/命令发送）
+#include "service/io_thread_pool.h"   // 共享 I/O 线程的引用释放
 
 #include <QDateTime>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QList>
 #include <QMetaObject> // QMetaObject::invokeMethod：跨线程调用槽函数
 #include <QTimer>
 
@@ -42,26 +51,30 @@ QString decodeVersionRegisters(const QVector<quint16>& registers)
 // =============================================================================
 // 构造函数：创建通信对象、迁移到子线程、建立信号槽连接、启动线程
 // =============================================================================
-DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
+DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config,
+                             QThread* ioThread)
     : QObject(parent)
     , config_(config)
-    , ring_(config.channelCount, 512, 256)
 {
-    // 摘要累加器按通道数初始化（仅主线程访问，无需加锁）。
-    summarySum_.assign(config_.channelCount, 0.0);
-    summaryCount_.assign(config_.channelCount, 0);
-    summaryMin_.assign(config_.channelCount, 0);
-    summaryMax_.assign(config_.channelCount, 0);
+    // 线程归属：外部传入（IoThreadPool 借出）时共享，否则自建独占线程。
+    if (ioThread != nullptr) {
+        thread_ = ioThread;
+        borrowedThread_ = true;
+    } else {
+        thread_ = new QThread(this);
+    }
+
+    // 摘要/统计/采集全部由收包 worker 处理，这里只创建并迁移到通信线程。
     // 1) 创建通信对象。注意：此时它仍属于主线程。
     transport_ = new infra::TcpTransport();
 
     // 2) 把对象"移动"到子线程。
     //    之后它的槽函数会在子线程执行，内部 socket 的 readyRead 也在子线程触发。
-    transport_->moveToThread(&thread_);
+    transport_->moveToThread(thread_);
 
     // 3) 线程结束时删除通信对象，避免泄漏。
     //    QThread::finished 在子线程事件循环退出时发出。
-    connect(&thread_, &QThread::finished, transport_, &QObject::deleteLater);
+    connect(thread_, &QThread::finished, transport_, &QObject::deleteLater);
 
     // 4) 连接成功：更新状态并通知界面。
     //    Qt::QueuedConnection 表示"把调用排到接收者所在线程的事件队列里执行"，
@@ -78,7 +91,7 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
     // 5) 连接断开：同样回到主线程处理。
     connect(transport_, &infra::TcpTransport::closed, this, [this] {
         connected_ = false;
-        flushSummary(); // 断线前把不完整的一秒也存下来
+        flushIngestSummary(); // 断线前把不完整的一秒也存下来
         emit connectedChanged(false, QStringLiteral("未连接"));
         emit logMessage(QStringLiteral("TCP 连接断开"));
         scheduleReconnect();
@@ -90,23 +103,44 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
         scheduleReconnect();
     }, Qt::QueuedConnection);
 
-    // 7) 收到字节：交给 onBytes 解析。
-    //    onBytes 是成员函数槽，队列连接会把 QByteArray 拷贝一份投递到主线程，
-    //    因此 transport 的缓冲区可以立刻复用，不会有悬垂引用。
+    // 7) 收到字节：直接在通信线程内交给收包 worker 解析（同线程直连，零跨线程拷贝）。
+    ingest_ = new IngestWorker(config_, &ringPtr_, &lastInboundMs_, &hexLogging_, &captureStore_);
+    ingest_->moveToThread(thread_);
+    connect(thread_, &QThread::finished, ingest_, &QObject::deleteLater);
+    connect(ingest_, &IngestWorker::summaryReady, this, &DeviceService::summaryReady,
+            Qt::QueuedConnection);
+    connect(ingest_, &IngestWorker::statsSnapshot, this, &DeviceService::onStatsSnapshot,
+            Qt::QueuedConnection);
+    connect(ingest_, &IngestWorker::infoFrame, this, &DeviceService::onCustomInfoFrame,
+            Qt::QueuedConnection);
+    connect(ingest_, &IngestWorker::ackFrame, this, &DeviceService::onCustomAckFrame,
+            Qt::QueuedConnection);
+    connect(ingest_, &IngestWorker::logMessage, this, &DeviceService::logMessage,
+            Qt::QueuedConnection);
+    connect(ingest_, &IngestWorker::captureFinished, this,
+            &DeviceService::onIngestCaptureFinished, Qt::QueuedConnection);
+    // 连接建立后重置相对时间轴（worker 在通信线程内执行）。
+    connect(this, &DeviceService::connectedChanged, ingest_,
+            [this](bool connected, const QString&) {
+                if (connected && ingest_ != nullptr)
+                    ingest_->resetSession();
+            },
+            Qt::QueuedConnection);
     connect(transport_, &infra::TcpTransport::bytesReceived,
-            this, &DeviceService::onBytes, Qt::QueuedConnection);
+            ingest_, &IngestWorker::onBytes, Qt::DirectConnection);
 
     // 8) 启动线程事件循环。此后 moveToThread 过去的对象才开始"活"在子线程。
-    thread_.start();
+    //    共享线程由线程池启动并常驻，这里不能重复 start。
+    if (!borrowedThread_)
+        thread_->start();
 
     // 9) Modbus TCP 主站：与自定义协议并存，按界面选择的模式使用。
     modbus_ = new infra::ModbusTcpClient();
-    modbus_->moveToThread(&thread_);
-    connect(&thread_, &QThread::finished, modbus_, &QObject::deleteLater);
+    modbus_->moveToThread(thread_);
+    connect(thread_, &QThread::finished, modbus_, &QObject::deleteLater);
 
     connect(modbus_, &infra::ModbusTcpClient::opened, this, [this] {
         connected_ = true;
-        modbusStartMs_ = 0; // 新会话，重新计时
         reconnectAttempt_ = 0;
         reconnectPending_ = false;
         ++reconnectToken_;
@@ -116,7 +150,7 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
 
     connect(modbus_, &infra::ModbusTcpClient::closed, this, [this] {
         connected_ = false;
-        flushSummary();
+        flushIngestSummary();
         emit connectedChanged(false, QStringLiteral("未连接"));
         emit logMessage(QStringLiteral("Modbus TCP 连接断开"));
         scheduleReconnect();
@@ -128,7 +162,7 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
     }, Qt::QueuedConnection);
 
     connect(modbus_, &infra::ModbusTcpClient::registersUpdated,
-            this, &DeviceService::onModbusRegisters, Qt::QueuedConnection);
+            ingest_, &IngestWorker::onRegisters, Qt::DirectConnection);
     connect(modbus_, &infra::ModbusTcpClient::writeCompleted,
             this, &DeviceService::onWriteCompleted, Qt::QueuedConnection);
     connect(modbus_, &infra::ModbusTcpClient::readCompleted,
@@ -136,12 +170,11 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
 
     // 10) Modbus RTU 主站（串口），结构与 TCP 版一致。
     rtu_ = new infra::ModbusRtuClient();
-    rtu_->moveToThread(&thread_);
-    connect(&thread_, &QThread::finished, rtu_, &QObject::deleteLater);
+    rtu_->moveToThread(thread_);
+    connect(thread_, &QThread::finished, rtu_, &QObject::deleteLater);
 
     connect(rtu_, &infra::ModbusRtuClient::opened, this, [this] {
         connected_ = true;
-        modbusStartMs_ = 0;
         reconnectAttempt_ = 0;
         reconnectPending_ = false;
         ++reconnectToken_;
@@ -151,7 +184,7 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
 
     connect(rtu_, &infra::ModbusRtuClient::closed, this, [this] {
         connected_ = false;
-        flushSummary();
+        flushIngestSummary();
         emit connectedChanged(false, QStringLiteral("未连接"));
         emit logMessage(QStringLiteral("Modbus RTU 连接关闭"));
         scheduleReconnect();
@@ -163,7 +196,7 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
     }, Qt::QueuedConnection);
 
     connect(rtu_, &infra::ModbusRtuClient::registersUpdated,
-            this, &DeviceService::onModbusRegisters, Qt::QueuedConnection);
+            ingest_, &IngestWorker::onRegisters, Qt::DirectConnection);
     connect(rtu_, &infra::ModbusRtuClient::writeCompleted,
             this, &DeviceService::onWriteCompleted, Qt::QueuedConnection);
     connect(rtu_, &infra::ModbusRtuClient::readCompleted,
@@ -171,12 +204,11 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
 
     // 11) OPC UA 客户端。
     opcua_ = new infra::OpcUaClient();
-    opcua_->moveToThread(&thread_);
-    connect(&thread_, &QThread::finished, opcua_, &QObject::deleteLater);
+    opcua_->moveToThread(thread_);
+    connect(thread_, &QThread::finished, opcua_, &QObject::deleteLater);
 
     connect(opcua_, &infra::OpcUaClient::opened, this, [this] {
         connected_ = true;
-        modbusStartMs_ = 0;
         reconnectAttempt_ = 0;
         reconnectPending_ = false;
         ++reconnectToken_;
@@ -186,7 +218,7 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
 
     connect(opcua_, &infra::OpcUaClient::closed, this, [this] {
         connected_ = false;
-        flushSummary();
+        flushIngestSummary();
         emit connectedChanged(false, QStringLiteral("未连接"));
         emit logMessage(QStringLiteral("OPC UA 会话关闭"));
         scheduleReconnect();
@@ -198,7 +230,7 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
     }, Qt::QueuedConnection);
 
     connect(opcua_, &infra::OpcUaClient::valuesUpdated,
-            this, &DeviceService::onOpcUaValues, Qt::QueuedConnection);
+            ingest_, &IngestWorker::onScalarValues, Qt::DirectConnection);
     connect(opcua_, &infra::OpcUaClient::writeCompleted,
             this, &DeviceService::onWriteCompleted, Qt::QueuedConnection);
     connect(opcua_, &infra::OpcUaClient::readCompleted,
@@ -207,12 +239,11 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
     // 12) SCPI 仪器客户端（SCPI-RAW over TCP，默认端口 5025）。
     //     周期查询结果作为 CH0 的采样点，复用"寄存器值 → 采样块"的入库链路。
     scpi_ = new infra::ScpiClient();
-    scpi_->moveToThread(&thread_);
-    connect(&thread_, &QThread::finished, scpi_, &QObject::deleteLater);
+    scpi_->moveToThread(thread_);
+    connect(thread_, &QThread::finished, scpi_, &QObject::deleteLater);
 
     connect(scpi_, &infra::ScpiClient::opened, this, [this] {
         connected_ = true;
-        modbusStartMs_ = 0;
         reconnectAttempt_ = 0;
         reconnectPending_ = false;
         ++reconnectToken_;
@@ -222,7 +253,7 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
 
     connect(scpi_, &infra::ScpiClient::closed, this, [this] {
         connected_ = false;
-        flushSummary();
+        flushIngestSummary();
         emit connectedChanged(false, QStringLiteral("未连接"));
         emit logMessage(QStringLiteral("SCPI 仪器连接断开"));
         scheduleReconnect();
@@ -236,9 +267,80 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
     connect(scpi_, &infra::ScpiClient::queryCompleted,
             this, &DeviceService::onScpiQueryCompleted, Qt::QueuedConnection);
     connect(scpi_, &infra::ScpiClient::measurement,
-            this, &DeviceService::onScpiMeasurement, Qt::QueuedConnection);
+            ingest_, [this](double value) {
+                if (ingest_ != nullptr)
+                    ingest_->onScpiMeasurement(value, lastScpiScale_.load());
+            }, Qt::DirectConnection);
 
-    // 13) 链路心跳：连接建立后按周期检查入站活性（默认 5 秒一次）。
+    // 13) MQTT 3.1.1 客户端：订阅数据主题，把 JSON 字段映射成一行采样。
+    mqtt_ = new infra::MqttClient();
+    mqtt_->moveToThread(thread_);
+    connect(thread_, &QThread::finished, mqtt_, &QObject::deleteLater);
+
+    connect(mqtt_, &infra::MqttClient::opened, this, [this] {
+        connected_ = true;
+        reconnectAttempt_ = 0;
+        reconnectPending_ = false;
+        ++reconnectToken_;
+        emit connectedChanged(true, QStringLiteral("已连接（MQTT）"));
+        emit logMessage(QStringLiteral("MQTT 会话建立"));
+    }, Qt::QueuedConnection);
+
+    connect(mqtt_, &infra::MqttClient::closed, this, [this] {
+        connected_ = false;
+        flushIngestSummary();
+        emit connectedChanged(false, QStringLiteral("未连接"));
+        emit logMessage(QStringLiteral("MQTT 会话断开"));
+        scheduleReconnect();
+    }, Qt::QueuedConnection);
+
+    connect(mqtt_, &infra::MqttClient::failed, this, [this](const QString& reason) {
+        emit logMessage(QStringLiteral("MQTT 错误：") + reason);
+        scheduleReconnect();
+    }, Qt::QueuedConnection);
+
+    connect(mqtt_, &infra::MqttClient::valuesUpdated,
+            ingest_, &IngestWorker::onScalarValues, Qt::DirectConnection);
+    connect(mqtt_, &infra::MqttClient::writeCompleted,
+            this, &DeviceService::onWriteCompleted, Qt::QueuedConnection);
+    connect(mqtt_, &infra::MqttClient::readCompleted,
+            this, &DeviceService::onOpcUaReadCompleted, Qt::QueuedConnection);
+
+    // 14) EtherNet/IP：周期 Read Tag，结果按标签顺序映射为一行采样。
+    eip_ = new infra::EipClient();
+    eip_->moveToThread(thread_);
+    connect(thread_, &QThread::finished, eip_, &QObject::deleteLater);
+
+    connect(eip_, &infra::EipClient::opened, this, [this] {
+        connected_ = true;
+        reconnectAttempt_ = 0;
+        reconnectPending_ = false;
+        ++reconnectToken_;
+        emit connectedChanged(true, QStringLiteral("已连接（EtherNet/IP）"));
+        emit logMessage(QStringLiteral("EtherNet/IP 会话建立"));
+    }, Qt::QueuedConnection);
+
+    connect(eip_, &infra::EipClient::closed, this, [this] {
+        connected_ = false;
+        flushIngestSummary();
+        emit connectedChanged(false, QStringLiteral("未连接"));
+        emit logMessage(QStringLiteral("EtherNet/IP 会话断开"));
+        scheduleReconnect();
+    }, Qt::QueuedConnection);
+
+    connect(eip_, &infra::EipClient::failed, this, [this](const QString& reason) {
+        emit logMessage(QStringLiteral("EtherNet/IP 错误：") + reason);
+        scheduleReconnect();
+    }, Qt::QueuedConnection);
+
+    connect(eip_, &infra::EipClient::valuesUpdated,
+            ingest_, &IngestWorker::onScalarValues, Qt::DirectConnection);
+    connect(eip_, &infra::EipClient::writeCompleted,
+            this, &DeviceService::onWriteCompleted, Qt::QueuedConnection);
+    connect(eip_, &infra::EipClient::readCompleted,
+            this, &DeviceService::onOpcUaReadCompleted, Qt::QueuedConnection);
+
+    // 15) 链路心跳：连接建立后按周期检查入站活性（默认 5 秒一次）。
     heartbeatTimer_ = new QTimer(this);
     heartbeatTimer_->setInterval(heartbeatIntervalMs_);
     connect(heartbeatTimer_, &QTimer::timeout, this, &DeviceService::sendHeartbeat);
@@ -251,13 +353,61 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config)
             });
 }
 
-// 析构：请求线程退出并等待其结束。
+// 析构：独占线程请求退出并等待；共享线程只摘除对象并释放引用。
 // 顺序很重要：必须先停线程，否则子线程可能还在回调已销毁的对象。
 DeviceService::~DeviceService()
 {
-    flushSummary();      // 退出前保存最后不完整的一秒
-    thread_.quit();      // 请求事件循环退出
-    thread_.wait(3000);  // 最多等待 3 秒，防止程序卡死退出
+    flushIngestSummary(); // 退出前保存最后不完整的一秒
+
+    if (borrowedThread_) {
+        shutdownSharedThread();
+        IoThreadPool::instance().release(thread_);
+        thread_ = nullptr;
+        return;
+    }
+
+    if (thread_ != nullptr) {
+        thread_->quit();      // 请求事件循环退出
+        thread_->wait(3000);  // 最多等待 3 秒，防止程序卡死退出
+        thread_ = nullptr;    // 线程对象以 this 为父对象，随基类析构释放
+    }
+}
+
+// 共享线程析构：不能 quit 线程，但要保证 worker 不再写即将释放的环形缓冲，
+// 且各通信对象在所属线程内被删除（不能跨线程 delete）。
+void DeviceService::shutdownSharedThread()
+{
+    if (thread_ == nullptr || ingest_ == nullptr)
+        return;
+
+    QMetaObject::invokeMethod(ingest_, [this] {
+        ringPtr_.store(nullptr, std::memory_order_release);
+        const QList<QObject*> objects{
+            transport_, modbus_, rtu_, opcua_, scpi_, mqtt_, eip_, ingest_};
+        for (QObject* object : objects) {
+            if (object != nullptr)
+                object->deleteLater();
+        }
+    }, Qt::BlockingQueuedConnection);
+
+    transport_ = nullptr;
+    modbus_ = nullptr;
+    rtu_ = nullptr;
+    opcua_ = nullptr;
+    scpi_ = nullptr;
+    mqtt_ = nullptr;
+    eip_ = nullptr;
+    ingest_ = nullptr;
+}
+
+// 按需分配环形缓冲：界面观察/测试访问时才创建，后台链路只算摘要。
+core::ChunkRingBuffer* DeviceService::ring()
+{
+    if (ring_ == nullptr) {
+        ring_ = std::make_unique<core::ChunkRingBuffer>(config_.channelCount, 512, 256);
+        ringPtr_.store(ring_.get(), std::memory_order_release);
+    }
+    return ring_.get();
 }
 
 // =============================================================================
@@ -276,7 +426,7 @@ void DeviceService::connectTcp(const QString& host, quint16 port)
     reconnectAttempt_ = 0;
     reconnectPending_ = false;
     ++reconnectToken_;
-    if (!thread_.isRunning()) // 线程没起来就什么都不做，避免 invoke 失败
+    if (!thread_->isRunning()) // 线程没起来就什么都不做，避免 invoke 失败
         return;
 
     // 切换协议前先关掉 Modbus，避免两条链路同时占用设备。
@@ -284,6 +434,12 @@ void DeviceService::connectTcp(const QString& host, quint16 port)
         client->close();
     }, Qt::QueuedConnection);
     QMetaObject::invokeMethod(scpi_, [client = scpi_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(mqtt_, [client = mqtt_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(eip_, [client = eip_] {
         client->close();
     }, Qt::QueuedConnection);
 
@@ -296,7 +452,6 @@ void DeviceService::connectTcp(const QString& host, quint16 port)
 void DeviceService::connectModbusTcp(const QString& host, quint16 port, int unitId)
 {
     mode_ = ConnectionMode::ModbusTcp;
-    modbusStartMs_ = 0;
     lastHost_ = host;
     lastPort_ = port;
     lastUnitId_ = unitId;
@@ -304,7 +459,7 @@ void DeviceService::connectModbusTcp(const QString& host, quint16 port, int unit
     reconnectAttempt_ = 0;
     reconnectPending_ = false;
     ++reconnectToken_;
-    if (!thread_.isRunning())
+    if (!thread_->isRunning())
         return;
 
     // 先断开其他链路（自定义协议 / RTU）。
@@ -317,6 +472,12 @@ void DeviceService::connectModbusTcp(const QString& host, quint16 port, int unit
     QMetaObject::invokeMethod(scpi_, [client = scpi_] {
         client->close();
     }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(mqtt_, [client = mqtt_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(eip_, [client = eip_] {
+        client->close();
+    }, Qt::QueuedConnection);
 
     QMetaObject::invokeMethod(modbus_, [client = modbus_, host, port, unitId] {
         client->open(host, port, unitId);
@@ -326,7 +487,6 @@ void DeviceService::connectModbusTcp(const QString& host, quint16 port, int unit
 void DeviceService::connectModbusRtu(const QString& portName, int baudRate, int unitId)
 {
     mode_ = ConnectionMode::ModbusRtu;
-    modbusStartMs_ = 0;
     lastSerialPort_ = portName;
     lastBaudRate_ = baudRate;
     lastUnitId_ = unitId;
@@ -334,7 +494,7 @@ void DeviceService::connectModbusRtu(const QString& portName, int baudRate, int 
     reconnectAttempt_ = 0;
     reconnectPending_ = false;
     ++reconnectToken_;
-    if (!thread_.isRunning())
+    if (!thread_->isRunning())
         return;
 
     QMetaObject::invokeMethod(transport_, [transport = transport_] {
@@ -344,6 +504,12 @@ void DeviceService::connectModbusRtu(const QString& portName, int baudRate, int 
         client->close();
     }, Qt::QueuedConnection);
     QMetaObject::invokeMethod(scpi_, [client = scpi_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(mqtt_, [client = mqtt_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(eip_, [client = eip_] {
         client->close();
     }, Qt::QueuedConnection);
 
@@ -356,13 +522,12 @@ void DeviceService::connectModbusRtu(const QString& portName, int baudRate, int 
 void DeviceService::connectOpcUa(const QString& endpoint)
 {
     mode_ = ConnectionMode::OpcUa;
-    modbusStartMs_ = 0;
     lastEndpoint_ = endpoint;
     manualDisconnect_ = false;
     reconnectAttempt_ = 0;
     reconnectPending_ = false;
     ++reconnectToken_;
-    if (!thread_.isRunning())
+    if (!thread_->isRunning())
         return;
 
     QMetaObject::invokeMethod(transport_, [transport = transport_] {
@@ -375,6 +540,12 @@ void DeviceService::connectOpcUa(const QString& endpoint)
         client->close();
     }, Qt::QueuedConnection);
     QMetaObject::invokeMethod(scpi_, [client = scpi_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(mqtt_, [client = mqtt_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(eip_, [client = eip_] {
         client->close();
     }, Qt::QueuedConnection);
 
@@ -399,7 +570,6 @@ void DeviceService::connectScpi(const QString& host, quint16 port,
                                 const QString& measureCommand, int pollMs, double scale)
 {
     mode_ = ConnectionMode::Scpi;
-    modbusStartMs_ = 0;
     lastHost_ = host;
     lastPort_ = port;
     lastScpiQuery_ = measureCommand.trimmed().isEmpty()
@@ -411,7 +581,7 @@ void DeviceService::connectScpi(const QString& host, quint16 port,
     reconnectAttempt_ = 0;
     reconnectPending_ = false;
     ++reconnectToken_;
-    if (!thread_.isRunning())
+    if (!thread_->isRunning())
         return;
 
     // 先断开其他链路，避免同一台仪器被两条通道占用。
@@ -427,12 +597,123 @@ void DeviceService::connectScpi(const QString& host, quint16 port,
     QMetaObject::invokeMethod(opcua_, [client = opcua_] {
         client->close();
     }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(mqtt_, [client = mqtt_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(eip_, [client = eip_] {
+        client->close();
+    }, Qt::QueuedConnection);
 
     const QString query = lastScpiQuery_;
     const int interval = lastScpiPollMs_;
     QMetaObject::invokeMethod(scpi_, [client = scpi_, host, port, query, interval] {
         client->setPolling(query, interval);
         client->open(host, port);
+    }, Qt::QueuedConnection);
+}
+
+// =============================================================================
+// connectMqtt：MQTT 3.1.1 客户端
+//
+// 数据主题的 JSON 字段按 options.fields 顺序映射到 CH0..CHn；
+// 命令主题发布 SET_VOUT/SET_IOUT/RESET，QoS1 PUBACK 作为写完成应答。
+// =============================================================================
+void DeviceService::connectMqtt(const QString& host, quint16 port,
+                                const QJsonObject& options)
+{
+    mode_ = ConnectionMode::Mqtt;
+    lastHost_ = host;
+    lastPort_ = port;
+    lastMqttOptions_ = options;
+    lastMqttRateHz_ = std::clamp(
+        options.value(QStringLiteral("sampleHz")).toInt(10), 1, 1000);
+    manualDisconnect_ = false;
+    reconnectAttempt_ = 0;
+    reconnectPending_ = false;
+    ++reconnectToken_;
+    if (!thread_->isRunning())
+        return;
+
+    QMetaObject::invokeMethod(transport_, [transport = transport_] {
+        transport->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(modbus_, [client = modbus_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(rtu_, [client = rtu_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(opcua_, [client = opcua_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(scpi_, [client = scpi_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(eip_, [client = eip_] {
+        client->close();
+    }, Qt::QueuedConnection);
+
+    QMetaObject::invokeMethod(mqtt_, [client = mqtt_, host, port, options] {
+        client->open(host, port, options);
+    }, Qt::QueuedConnection);
+}
+
+// =============================================================================
+// connectEip：EtherNet/IP（CIP 显式报文）
+//
+// 未配置 tags 时按通道数生成 CH0..CHn-1；Read Tag 结果按标签顺序入库。
+// =============================================================================
+void DeviceService::connectEip(const QString& host, quint16 port,
+                               const QJsonObject& options)
+{
+    mode_ = ConnectionMode::EthernetIp;
+    lastHost_ = host;
+    lastPort_ = port;
+    manualDisconnect_ = false;
+    reconnectAttempt_ = 0;
+    reconnectPending_ = false;
+    ++reconnectToken_;
+
+    QJsonObject effective = options;
+    if (effective.value(QStringLiteral("tags")).toArray().isEmpty()) {
+        QJsonArray tags;
+        for (int i = 0; i < std::max(1, config_.channelCount); ++i)
+            tags.append(QStringLiteral("CH%1").arg(i));
+        effective.insert(QStringLiteral("tags"), tags);
+    }
+    const int pollMs = std::clamp(
+        effective.value(QStringLiteral("pollMs")).toInt(100), 20, 5000);
+    effective.insert(QStringLiteral("pollMs"), pollMs);
+    lastEipOptions_ = effective;
+    lastEipRateHz_ = std::max(1, 1000 / pollMs);
+
+    if (!thread_->isRunning())
+        return;
+
+    QMetaObject::invokeMethod(transport_, [transport = transport_] {
+        transport->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(modbus_, [client = modbus_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(rtu_, [client = rtu_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(opcua_, [client = opcua_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(scpi_, [client = scpi_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(mqtt_, [client = mqtt_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(eip_, [client = eip_] {
+        client->close();
+    }, Qt::QueuedConnection);
+
+    QMetaObject::invokeMethod(eip_, [client = eip_, host, port, effective] {
+        client->open(host, port, effective);
     }, Qt::QueuedConnection);
 }
 
@@ -449,7 +730,7 @@ void DeviceService::disconnectDevice()
     reconnectPending_ = false;
     ++reconnectToken_;
 
-    if (!thread_.isRunning())
+    if (!thread_->isRunning())
         return;
 
     closeCurrentLink();
@@ -458,7 +739,7 @@ void DeviceService::disconnectDevice()
 // 按当前协议关闭对应通信对象。
 void DeviceService::closeCurrentLink()
 {
-    if (!thread_.isRunning())
+    if (!thread_->isRunning())
         return;
 
     if (mode_.load() == ConnectionMode::ModbusTcp) {
@@ -484,6 +765,20 @@ void DeviceService::closeCurrentLink()
 
     if (mode_.load() == ConnectionMode::Scpi) {
         QMetaObject::invokeMethod(scpi_, [client = scpi_] {
+            client->close();
+        }, Qt::QueuedConnection);
+        return;
+    }
+
+    if (mode_.load() == ConnectionMode::Mqtt) {
+        QMetaObject::invokeMethod(mqtt_, [client = mqtt_] {
+            client->close();
+        }, Qt::QueuedConnection);
+        return;
+    }
+
+    if (mode_.load() == ConnectionMode::EthernetIp) {
+        QMetaObject::invokeMethod(eip_, [client = eip_] {
             client->close();
         }, Qt::QueuedConnection);
         return;
@@ -529,7 +824,7 @@ void DeviceService::scheduleReconnect()
 // 用最近一次连接参数重新打开链路（不重置重试计数）。
 void DeviceService::reopen()
 {
-    if (!thread_.isRunning())
+    if (!thread_->isRunning())
         return;
 
     switch (mode_.load()) {
@@ -580,6 +875,24 @@ void DeviceService::reopen()
                                   Qt::QueuedConnection);
         break;
     }
+    case ConnectionMode::Mqtt: {
+        QMetaObject::invokeMethod(mqtt_,
+                                  [client = mqtt_, host = lastHost_, port = lastPort_,
+                                   options = lastMqttOptions_] {
+                                      client->open(host, port, options);
+                                  },
+                                  Qt::QueuedConnection);
+        break;
+    }
+    case ConnectionMode::EthernetIp: {
+        QMetaObject::invokeMethod(eip_,
+                                  [client = eip_, host = lastHost_, port = lastPort_,
+                                   options = lastEipOptions_] {
+                                      client->open(host, port, options);
+                                  },
+                                  Qt::QueuedConnection);
+        break;
+    }
     }
 }
 
@@ -599,16 +912,11 @@ void DeviceService::setHeartbeatTiming(int intervalMs, int timeoutMs)
         heartbeatTimer_->setInterval(heartbeatIntervalMs_);
 }
 
-void DeviceService::touchInbound()
-{
-    lastInboundMs_ = QDateTime::currentMSecsSinceEpoch();
-}
-
 void DeviceService::startHeartbeat()
 {
     if (!heartbeatTimer_)
         return;
-    lastInboundMs_ = QDateTime::currentMSecsSinceEpoch();
+    lastInboundMs_.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
     if (!heartbeatTimer_->isActive())
         heartbeatTimer_->start();
 }
@@ -624,14 +932,20 @@ void DeviceService::sendHeartbeat()
     if (!connected_.load(std::memory_order_acquire))
         return;
 
+    // OPC UA 订阅只在数值变化时回调，静态工况下长时间没有入站事件；
+    // 链路活性由 UA 会话保活负责，这里不能用字节静默判定，否则会周期性误判断线。
+    if (mode_.load(std::memory_order_relaxed) == ConnectionMode::OpcUa)
+        return;
+
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (lastInboundMs_ == 0) {
-        lastInboundMs_ = now;
+    const qint64 lastInbound = lastInboundMs_.load(std::memory_order_relaxed);
+    if (lastInbound == 0) {
+        lastInboundMs_.store(now, std::memory_order_relaxed);
         return;
     }
 
-    if (now - lastInboundMs_ > heartbeatTimeoutMs_) {
-        const qint64 silentSec = (now - lastInboundMs_) / 1000;
+    if (now - lastInbound > heartbeatTimeoutMs_) {
+        const qint64 silentSec = (now - lastInbound) / 1000;
         stopHeartbeat();
         emit logMessage(QStringLiteral("链路 %1 秒无入站数据，判定心跳超时")
                             .arg(silentSec));
@@ -662,311 +976,11 @@ void DeviceService::sendHeartbeat()
 }
 
 // =============================================================================
-// onModbusRegisters：把一批寄存器值转成一个采样块
-//
-// 寄存器约定（与模拟器一致）：
-//   0 = 输出电压 mV，1 = 输出电流 mA，2 = 温度，3~5 预留
-// 时间轴从本次 Modbus 会话开始计时，避免用 epoch 秒导致坐标轴显示天文数字。
-// =============================================================================
-void DeviceService::onModbusRegisters(const QVector<quint16>& registers)
-{
-    if (registers.isEmpty())
-        return;
-
-    touchInbound();
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (modbusStartMs_ == 0)
-        modbusStartMs_ = now;
-
-    const std::uint32_t timestampMs =
-        static_cast<std::uint32_t>(now - modbusStartMs_);
-    const float startSec = static_cast<float>(timestampMs) / 1000.0f;
-
-    // Modbus 每次轮询只有 1 个采样时刻：构造一行交叠数据（长度 = 通道数）。
-    const int channelCount = config_.channelCount;
-    std::vector<std::int16_t> values(static_cast<std::size_t>(channelCount), 0);
-    for (int ch = 0; ch < channelCount && ch < registers.size(); ++ch)
-        values[static_cast<std::size_t>(ch)] = static_cast<std::int16_t>(registers.at(ch));
-
-    applyCalibration(values);
-
-    pushChunk(timestampMs, startSec, values.data(), 1);
-    ++stats_.blocks;
-    ++stats_.frames;
-    accumulateSummary(values.data(), 1);
-    // Modbus 轮询频率低（50Hz），逐点加锁的代价可以忽略。
-    if (captureActive_.load(std::memory_order_acquire)) {
-        const int channel = captureChannel_.load(std::memory_order_relaxed);
-        if (channel >= 0 && channel < channelCount) {
-            std::lock_guard<std::mutex> lock(captureMutex_);
-            if (captureActive_.load(std::memory_order_relaxed))
-                captureSamples_.push_back(values[static_cast<std::size_t>(channel)]);
-        }
-    }
-}
-
-// =============================================================================
-// onBytes：收包处理主干（运行在主线程）
-//
-// 步骤：
-//   1. 累计接收字节数
-//   2. 把字节喂给解码器；对每个解析出的帧执行回调
-//   3. 只处理 DATA 帧：解析负载 -> 拆成 SampleBlock -> 写入环形缓冲
-//   4. 同步统计信息
-// =============================================================================
-void DeviceService::onBytes(const QByteArray& data)
-{
-    // 报文诊断：只打印前 96 字节，避免 10kHz 数据把日志刷爆。
-    if (hexLogging_ && !data.isEmpty()) {
-        const QByteArray preview = data.left(96);
-        emit logMessage(QStringLiteral("RX %1B: %2%3")
-                            .arg(data.size())
-                            .arg(QString::fromLatin1(preview.toHex(' ')))
-                            .arg(data.size() > preview.size() ? QStringLiteral(" …")
-                                                              : QString()));
-    }
-
-    // QByteArray::size() 返回 int，这里显式转成无符号，便于统计大流量。
-    stats_.bytes += static_cast<std::uint64_t>(data.size());
-    touchInbound();
-
-    // constData() 返回 const char*，协议层要求 const uint8_t*，所以做一次 reinterpret_cast。
-    // 这是安全的：两者都是 1 字节宽度的字节视图，不涉及类型双关读取。
-    codec_.feed(reinterpret_cast<const std::uint8_t*>(data.constData()),
-                static_cast<std::size_t>(data.size()),
-                [this](const protocol::Frame& frame) {
-                    // ---------- 信息帧：设备返回文本（版本号等），唤醒 queryText ----------
-                    if (frame.type == protocol::FrameType::Info) {
-                        std::lock_guard<std::mutex> lock(ackMutex_);
-                        if (frame.seq == ackSeq_) {
-                            ackText_ = QString::fromUtf8(
-                                           reinterpret_cast<const char*>(frame.payload.data()),
-                                           static_cast<int>(frame.payload.size()))
-                                           .trimmed();
-                            ackStatus_ = 0;
-                            ackReceived_ = true;
-                            ackCv_.notify_all();
-                        }
-                        return;
-                    }
-
-                    // ---------- 应答帧：唤醒正在等待的 sendCommand ----------
-                    if (frame.type == protocol::FrameType::Ack) {
-                        protocol::AckPayload ack;
-                        if (!protocol::decodeAckPayload(frame.payload, ack))
-                            return;
-
-                        std::lock_guard<std::mutex> lock(ackMutex_);
-                        // 只接受当前正在等待的序号，避免历史应答干扰。
-                        if (frame.seq == ackSeq_) {
-                            ackStatus_ = ack.status;
-                            ackReceived_ = true;
-                            ackCv_.notify_all(); // 唤醒引擎线程
-                        }
-                        return;
-                    }
-
-                    // 只关心数据帧；心跳/命令等控制帧在上面或发送侧处理。
-                    if (frame.type != protocol::FrameType::Data)
-                        return;
-
-                    // 解析 DATA 负载；格式非法则静默丢弃（并可通过 stats 观察异常）。
-                    protocol::DataPayload payload;
-                    if (!protocol::decodeDataPayload(frame.payload, payload))
-                        return;
-
-                    // 通道数来自设备配置；采样值个数必须能被通道数整除。
-                    const int channelCount = config_.channelCount;
-                    if (channelCount <= 0
-                        || payload.samples.size() % static_cast<std::size_t>(channelCount) != 0) {
-                        emit logMessage(QStringLiteral("数据帧与设备配置不匹配（通道数 %1），已丢弃")
-                                            .arg(channelCount));
-                        return;
-                    }
-
-                    const int points = static_cast<int>(payload.samples.size()) / channelCount;
-                    const float startSec = static_cast<float>(payload.timestampMs) / 1000.0f;
-
-                    // 线性校准（配置了 gain/offset 时生效），后续采集/显示/判定都使用校准值。
-                    applyCalibration(payload.samples);
-
-                    // 若测试引擎正在采集某个通道，顺手把该通道的值收集到局部数组，
-                    // 每帧只加一次锁，避免逐点加锁拖慢收包。
-                    const bool capturing = captureActive_.load(std::memory_order_acquire);
-                    const int captureChannel = captureChannel_.load(std::memory_order_relaxed);
-                    const bool validCaptureChannel =
-                        captureChannel >= 0 && captureChannel < channelCount;
-                    std::vector<std::int16_t> captured;
-                    if (capturing && validCaptureChannel)
-                        captured.reserve(static_cast<std::size_t>(points));
-
-                    // 整帧写入分块缓冲（内部会按单块上限拆分，满时累计丢块）。
-                    pushChunk(payload.timestampMs, startSec, payload.samples.data(), points);
-                    stats_.blocks += static_cast<std::uint64_t>(points);
-                    accumulateSummary(payload.samples.data(), points);
-
-                    if (capturing && validCaptureChannel) {
-                        for (int i = 0; i < points; ++i) {
-                            captured.push_back(
-                                payload.samples[static_cast<std::size_t>(i) * channelCount
-                                                + static_cast<std::size_t>(captureChannel)]);
-                        }
-                    }
-
-                    if (!captured.empty()) {
-                        std::lock_guard<std::mutex> lock(captureMutex_);
-                        // 再次确认采集仍处于激活状态（可能刚被 sampleWindow 结束）。
-                        if (captureActive_.load(std::memory_order_relaxed))
-                            captureSamples_.insert(captureSamples_.end(),
-                                                   captured.begin(), captured.end());
-                    }
-                });
-
-    // 解码器的计数在 feed 之后更新，这里同步到统计结构。
-    stats_.frames = codec_.framesDecoded();
-    stats_.crcErrors = codec_.crcErrors();
-}
-
-// =============================================================================
-// pushChunk：把一块交叠采样写入分块缓冲
-//
-// 单块上限由 ring_.maxPointsPerChunk() 决定（512 点）；超过时按时间偏移拆成多块，
-// 保证每个 ChunkView 都能独立换算时间。缓冲满时累计 dropped，不阻塞收包。
-// =============================================================================
-bool DeviceService::pushChunk(std::uint32_t timestampMs, float startSec,
-                              const std::int16_t* interleaved, int pointCount)
-{
-    if (interleaved == nullptr || pointCount <= 0)
-        return true;
-
-    const int maxPoints = ring_.maxPointsPerChunk();
-    const int channelCount = config_.channelCount;
-    const double rate = std::max(1, config_.sampleRateHz);
-
-    bool allPushed = true;
-    int offset = 0;
-    while (offset < pointCount) {
-        const int count = std::min(maxPoints, pointCount - offset);
-
-        // 拆分后每一块的起始时间都要按采样率偏移，避免时间轴重叠。
-        const auto msOffset = static_cast<std::uint32_t>(
-            static_cast<double>(offset) * 1000.0 / rate);
-        const float secOffset = static_cast<float>(static_cast<double>(offset) / rate);
-
-        const std::int16_t* source =
-            interleaved + static_cast<std::size_t>(offset) * channelCount;
-
-        if (!ring_.push(timestampMs + msOffset, startSec + secOffset, source, count)) {
-            stats_.dropped += static_cast<std::uint64_t>(count);
-            allPushed = false;
-        }
-        offset += count;
-    }
-    return allPushed;
-}
-
-// =============================================================================
-// applyCalibration：按通道 gain/offset 做线性补偿
-//
-// 现场传感器/治具存在固定偏差时，通过 active.json 的 gain/offset 校正；
-// 校准后的值随数据块进入缓冲，界面显示、SPC、测试判定用的是同一份值。
-// =============================================================================
-void DeviceService::applyCalibration(std::vector<std::int16_t>& samples) const
-{
-    if (samples.empty() || !config_.hasCalibration())
-        return;
-
-    const int channelCount = std::max(1, config_.channelCount);
-    if (static_cast<int>(config_.channels.size()) < channelCount)
-        return;
-
-    for (std::size_t i = 0; i < samples.size(); ++i) {
-        const core::DeviceChannel& channel = config_.channels.at(
-            static_cast<int>(i % static_cast<std::size_t>(channelCount)));
-        if (std::abs(channel.gain - 1.0) < 1e-9 && std::abs(channel.offset) < 1e-9)
-            continue;
-        const double value = samples[i] * channel.gain + channel.offset;
-        samples[i] = static_cast<std::int16_t>(std::clamp(value, -32768.0, 32767.0));
-    }
-}
-
-// =============================================================================
-// accumulateSummary：把一批采样累加到"当前秒"的 min/max/avg/count
-//
-// 时间粒度用系统墙钟（Unix 秒），方便历史趋势按时间查询；
-// 批内跨秒的误差最多一个批次（10ms），对 1 秒粒度的趋势没有影响。
-// =============================================================================
-void DeviceService::accumulateSummary(const std::int16_t* interleaved, int pointCount)
-{
-    const int channels = config_.channelCount;
-    if (interleaved == nullptr || pointCount <= 0 || channels <= 0)
-        return;
-
-    const qint64 sec = QDateTime::currentSecsSinceEpoch();
-    if (sec != summarySec_) {
-        flushSummary(); // 输出上一秒（如果已有数据）
-        summarySec_ = sec;
-    }
-
-    for (int i = 0; i < pointCount; ++i) {
-        const std::int16_t* point = interleaved + static_cast<std::size_t>(i) * channels;
-        for (int ch = 0; ch < channels; ++ch) {
-            const int value = point[ch];
-            if (summaryCount_[ch] == 0) {
-                summaryMin_[ch] = value;
-                summaryMax_[ch] = value;
-            } else {
-                summaryMin_[ch] = std::min(summaryMin_[ch], value);
-                summaryMax_[ch] = std::max(summaryMax_[ch], value);
-            }
-            summarySum_[ch] += value;
-            ++summaryCount_[ch];
-        }
-    }
-}
-
-// =============================================================================
-// flushSummary：输出当前累计的一秒并清零
-// =============================================================================
-void DeviceService::flushSummary()
-{
-    if (summarySec_ < 0)
-        return;
-
-    DeviceSummary summary;
-    summary.epochSec = summarySec_;
-    summary.channels.resize(config_.channelCount);
-
-    bool hasData = false;
-    for (int ch = 0; ch < config_.channelCount; ++ch) {
-        const int count = summaryCount_[ch];
-        if (count <= 0)
-            continue;
-
-        ChannelSummary& channel = summary.channels[ch];
-        channel.minValue = summaryMin_[ch];
-        channel.maxValue = summaryMax_[ch];
-        channel.avgValue = summarySum_[ch] / count;
-        channel.sampleCount = count;
-
-        summarySum_[ch] = 0.0;
-        summaryCount_[ch] = 0;
-        summaryMin_[ch] = 0;
-        summaryMax_[ch] = 0;
-        hasData = true;
-    }
-
-    summarySec_ = -1;
-    if (hasData)
-        emit summaryReady(summary);
-}
-
-// =============================================================================
 // sendCommand：下发命令并同步等待应答（在引擎线程中阻塞）
 //
 // 线程交互：
 //   引擎线程 -> 本函数 -> 投递到传输线程发送 -> 返回等待
-//   主线程 onBytes 收到 Ack -> 条件变量唤醒本函数
+//   收包 worker 收到 Ack -> 条件变量唤醒本函数
 // 这样 UI 线程始终不被阻塞。
 // =============================================================================
 bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int value,
@@ -1089,6 +1103,128 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
         return true;
     }
 
+    // ---- MQTT：命令发布到命令主题，QoS1 PUBACK 唤醒这里 ----
+    if (mode_.load() == ConnectionMode::Mqtt) {
+        QJsonObject body;
+        switch (command) {
+        case test::DeviceCommand::SetVout:
+            body.insert(QStringLiteral("cmd"), QStringLiteral("SET_VOUT"));
+            body.insert(QStringLiteral("value"), std::clamp(value, -32768, 32767));
+            break;
+        case test::DeviceCommand::SetIout:
+            body.insert(QStringLiteral("cmd"), QStringLiteral("SET_IOUT"));
+            body.insert(QStringLiteral("value"), std::clamp(value, -32768, 32767));
+            break;
+        case test::DeviceCommand::Reset:
+            body.insert(QStringLiteral("cmd"), QStringLiteral("RESET"));
+            break;
+        case test::DeviceCommand::ReadMeasure: {
+            // 事件驱动协议：最近 5 秒有数据即视为可读；具体采样由 sampleWindow 获取。
+            const qint64 age = lastInboundAgeMs();
+            status = (age >= 0 && age <= 5000) ? 0 : 0xFF;
+            return status == 0;
+        }
+        default:
+            return false;
+        }
+
+        const quint16 transaction = static_cast<quint16>(
+            0x8000 | (nextSeq_.fetch_add(1) & 0x7FFF));
+        {
+            std::lock_guard<std::mutex> lock(ackMutex_);
+            ackSeq_ = transaction;
+            ackReceived_ = false;
+            ackStatus_ = 0xFF;
+        }
+
+        const QString topic = lastMqttOptions_
+                                  .value(QStringLiteral("cmdTopic"))
+                                  .toString(QStringLiteral("aegis/cmd"));
+        const int qos = qBound(0, lastMqttOptions_
+                                      .value(QStringLiteral("qos"))
+                                      .toInt(1), 1);
+        const QByteArray payload =
+            QJsonDocument(body).toJson(QJsonDocument::Compact);
+
+        QMetaObject::invokeMethod(mqtt_,
+                                  [client = mqtt_, transaction, topic, payload, qos] {
+                                      client->publishCommand(transaction, topic.toUtf8(),
+                                                             payload, qos);
+                                  },
+                                  Qt::QueuedConnection);
+
+        std::unique_lock<std::mutex> lock(ackMutex_);
+        const bool received = ackCv_.wait_for(
+            lock, std::chrono::milliseconds(std::max(1, timeoutMs)),
+            [this] { return ackReceived_; });
+        if (!received)
+            return false;
+
+        status = ackStatus_;
+        ackReceived_ = false;
+        return true;
+    }
+
+    // ---- EtherNet/IP：CIP Write Tag，应答通过 writeCompleted 唤醒 ----
+    if (mode_.load() == ConnectionMode::EthernetIp) {
+        QString tag;
+        int typeCode = protocol::eip::TypeReal;
+        double writeValue = value;
+
+        switch (command) {
+        case test::DeviceCommand::SetVout:
+            tag = lastEipOptions_.value(QStringLiteral("tagVout"))
+                      .toString(QStringLiteral("Aegis.Vout"));
+            break;
+        case test::DeviceCommand::SetIout:
+            tag = lastEipOptions_.value(QStringLiteral("tagIout"))
+                      .toString(QStringLiteral("Aegis.Iout"));
+            break;
+        case test::DeviceCommand::Reset:
+            tag = lastEipOptions_.value(QStringLiteral("tagReset"))
+                      .toString(QStringLiteral("Aegis.Reset"));
+            typeCode = protocol::eip::TypeBool;
+            writeValue = 1.0;
+            break;
+        case test::DeviceCommand::ReadMeasure: {
+            const qint64 age = lastInboundAgeMs();
+            status = (age >= 0 && age <= 5000) ? 0 : 0xFF;
+            return status == 0;
+        }
+        default:
+            return false;
+        }
+        if (tag.isEmpty())
+            return false;
+
+        const quint16 transaction = static_cast<quint16>(
+            0x8000 | (nextSeq_.fetch_add(1) & 0x7FFF));
+        {
+            std::lock_guard<std::mutex> lock(ackMutex_);
+            ackSeq_ = transaction;
+            ackReceived_ = false;
+            ackStatus_ = 0xFF;
+        }
+
+        QMetaObject::invokeMethod(eip_,
+                                  [client = eip_, transaction, tag, typeCode, writeValue] {
+                                      client->writeTag(transaction, tag, typeCode,
+                                                       writeValue);
+                                  },
+                                  Qt::QueuedConnection);
+
+        std::unique_lock<std::mutex> lock(ackMutex_);
+        const bool received = ackCv_.wait_for(
+            lock, std::chrono::milliseconds(std::max(1, timeoutMs)),
+            [this] { return ackReceived_; });
+        if (!received)
+            return false;
+
+        status = ackStatus_;
+        ackReceived_ = false;
+        return true;
+    }
+
     // ---- Modbus 模式：测试命令映射成"写单个寄存器" ----
     if (mode_.load() != ConnectionMode::CustomProtocol) {
         quint16 address = 0;
@@ -1185,7 +1321,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
         ackStatus_ = 0xFF;
     }
 
-    if (!thread_.isRunning())
+    if (!thread_->isRunning())
         return false;
 
     // 投递到传输线程写 socket。
@@ -1276,6 +1412,73 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
         return true;
     }
 
+    // ---- MQTT：返回版本主题最近一次文本（retained 或设备主动上报） ----
+    if (mode_.load() == ConnectionMode::Mqtt) {
+        const quint16 transaction = nextTransaction();
+        {
+            std::lock_guard<std::mutex> lock(ackMutex_);
+            ackSeq_ = transaction;
+            ackReceived_ = false;
+            ackStatus_ = 0xFF;
+            ackText_.clear();
+        }
+
+        QMetaObject::invokeMethod(mqtt_,
+                                  [client = mqtt_, transaction, waitMs] {
+                                      client->requestText(transaction, waitMs);
+                                  },
+                                  Qt::QueuedConnection);
+
+        std::unique_lock<std::mutex> lock(ackMutex_);
+        const bool received = ackCv_.wait_for(
+            lock, std::chrono::milliseconds(waitMs),
+            [this] { return ackReceived_; });
+        if (!received)
+            return fail(QStringLiteral("读取版本超时"));
+        if (ackStatus_ != 0)
+            return fail(QStringLiteral("设备未返回版本信息"));
+
+        if (value)
+            *value = ackText_;
+        ackReceived_ = false;
+        return true;
+    }
+
+    // ---- EtherNet/IP：Read Tag 读取版本字符串标签 ----
+    if (mode_.load() == ConnectionMode::EthernetIp) {
+        const QString tag = lastEipOptions_.value(QStringLiteral("tagVersion"))
+                                .toString(QStringLiteral("Aegis.Version"));
+        if (tag.isEmpty())
+            return fail(QStringLiteral("未配置版本标签"));
+
+        const quint16 transaction = nextTransaction();
+        {
+            std::lock_guard<std::mutex> lock(ackMutex_);
+            ackSeq_ = transaction;
+            ackReceived_ = false;
+            ackStatus_ = 0xFF;
+            ackText_.clear();
+        }
+
+        QMetaObject::invokeMethod(eip_, [client = eip_, transaction, tag] {
+            client->readTag(transaction, tag);
+        }, Qt::QueuedConnection);
+
+        std::unique_lock<std::mutex> lock(ackMutex_);
+        const bool received = ackCv_.wait_for(
+            lock, std::chrono::milliseconds(waitMs),
+            [this] { return ackReceived_; });
+        if (!received)
+            return fail(QStringLiteral("读取版本超时"));
+        if (ackStatus_ != 0)
+            return fail(QStringLiteral("设备未返回版本信息"));
+
+        if (value)
+            *value = ackText_;
+        ackReceived_ = false;
+        return true;
+    }
+
     // ---- 自定义协议：ReadVersion 命令 + Info 帧文本应答 ----
     if (mode_.load() == ConnectionMode::CustomProtocol) {
         protocol::CommandPayload payload;
@@ -1301,7 +1504,7 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
             ackText_.clear();
         }
 
-        if (!thread_.isRunning())
+        if (!thread_->isRunning())
             return fail(QStringLiteral("通信线程未运行"));
 
         if (hexLogging_) {
@@ -1339,7 +1542,7 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
             ackText_.clear();
         }
 
-        if (!thread_.isRunning())
+        if (!thread_->isRunning())
             return fail(QStringLiteral("通信线程未运行"));
 
         if (mode_.load() == ConnectionMode::ModbusTcp) {
@@ -1391,7 +1594,7 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
             ackText_.clear();
         }
 
-        if (!thread_.isRunning())
+        if (!thread_->isRunning())
             return fail(QStringLiteral("通信线程未运行"));
 
         QMetaObject::invokeMethod(opcua_,
@@ -1419,10 +1622,10 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
 }
 
 // =============================================================================
-// sampleWindow：采集指定通道在窗口内的全部采样值
+// sampleWindow：同步采样（只允许测试引擎/测试线程调用）
 //
-// 做法：置位采集标志 -> 睡眠窗口时长 -> 关闭标志并取走数据。
-// 采集由 onBytes 在主线程完成，本函数只负责"开窗/关窗"。
+// 采集由收包 worker 在通信线程完成；本函数只投递请求并等待结果，
+// 不再用 msleep 占住调用线程之外的时间。界面改用异步接口。
 // =============================================================================
 std::vector<std::int16_t> DeviceService::sampleWindow(int channel, int windowMs,
                                                      const QString& linkId)
@@ -1432,74 +1635,156 @@ std::vector<std::int16_t> DeviceService::sampleWindow(int channel, int windowMs,
         return {};
     if (!connected_)
         return {};
+    if (!thread_->isRunning() || ingest_ == nullptr)
+        return {};
+
+    const quint64 id = nextCaptureId_.fetch_add(1);
+    {
+        // 先登记"这是同步等待"，再投递；主线程的完成回调会跳过该 id。
+        std::lock_guard<std::mutex> lock(syncCaptureMutex_);
+        syncCaptureIds_.insert(id);
+    }
+    QMetaObject::invokeMethod(ingest_, [worker = ingest_, id, channel, windowMs] {
+        worker->beginCapture(id, channel, windowMs);
+    }, Qt::QueuedConnection);
+
+    std::unique_lock<std::mutex> lock(captureStore_.mutex);
+    const bool ready = captureStore_.cv.wait_for(
+        lock, std::chrono::milliseconds(std::max(1, windowMs) + 300),
+        [this, id] { return captureStore_.results.find(id) != captureStore_.results.end(); });
+
+    if (!ready) {
+        lock.unlock();
+        {
+            std::lock_guard<std::mutex> syncLock(syncCaptureMutex_);
+            syncCaptureIds_.erase(id);
+        }
+        QMetaObject::invokeMethod(ingest_, [worker = ingest_, id] {
+            worker->cancelCapture(id);
+        }, Qt::QueuedConnection);
+        return {};
+    }
+
+    CaptureResult result = std::move(captureStore_.results[id]);
+    captureStore_.results.erase(id);
+    lock.unlock();
 
     {
-        std::lock_guard<std::mutex> lock(captureMutex_);
-        captureSamples_.clear();
+        std::lock_guard<std::mutex> syncLock(syncCaptureMutex_);
+        syncCaptureIds_.erase(id);
     }
-    captureChannel_.store(channel, std::memory_order_relaxed);
-    captureActive_.store(true, std::memory_order_release);
 
-    QThread::msleep(static_cast<unsigned long>(std::max(0, windowMs)));
-
-    captureActive_.store(false, std::memory_order_release);
-
-    std::lock_guard<std::mutex> lock(captureMutex_);
-    return captureSamples_;
+    return result.ok ? result.samples : std::vector<std::int16_t>{};
 }
 
 // =============================================================================
-// onOpcUaValues：把一批节点值转成采样块（逻辑与 Modbus 一致）
+// requestSampleWindow / cancelSampleWindow：界面使用的异步采样接口
 // =============================================================================
-void DeviceService::onOpcUaValues(const QVector<double>& values)
+quint64 DeviceService::requestSampleWindow(int channel, int windowMs)
 {
-    if (values.isEmpty())
+    if (channel < 0 || channel >= config_.channelCount)
+        return 0;
+    if (!connected_ || !thread_->isRunning() || ingest_ == nullptr)
+        return 0;
+
+    const quint64 id = nextCaptureId_.fetch_add(1);
+    QMetaObject::invokeMethod(ingest_, [worker = ingest_, id, channel, windowMs] {
+        worker->beginCapture(id, channel, windowMs);
+    }, Qt::QueuedConnection);
+    return id;
+}
+
+void DeviceService::cancelSampleWindow(quint64 captureId)
+{
+    if (captureId == 0)
         return;
+    canceledCaptures_.insert(captureId);
+    if (ingest_ != nullptr) {
+        QMetaObject::invokeMethod(ingest_, [worker = ingest_, captureId] {
+            worker->cancelCapture(captureId);
+        }, Qt::QueuedConnection);
+    }
+}
 
-    touchInbound();
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (modbusStartMs_ == 0)
-        modbusStartMs_ = now;
-
-    const std::uint32_t timestampMs =
-        static_cast<std::uint32_t>(now - modbusStartMs_);
-    const float startSec = static_cast<float>(timestampMs) / 1000.0f;
-
-    const int channelCount = config_.channelCount;
-    std::vector<std::int16_t> samples(static_cast<std::size_t>(channelCount), 0);
-    for (int ch = 0; ch < channelCount; ++ch) {
-        const double raw = ch < values.size() ? values.at(ch) : 0.0;
-        samples[static_cast<std::size_t>(ch)] =
-            static_cast<std::int16_t>(std::clamp(raw, -32768.0, 32767.0));
+void DeviceService::onIngestCaptureFinished(quint64 captureId, int channel, bool ok,
+                                            const QString& error)
+{
+    const auto canceled = canceledCaptures_.find(captureId);
+    if (canceled != canceledCaptures_.end()) {
+        canceledCaptures_.erase(canceled);
+        return; // 主动取消，不向界面报失败
     }
 
-    applyCalibration(samples);
-
-    pushChunk(timestampMs, startSec, samples.data(), 1);
-    ++stats_.blocks;
-    ++stats_.frames;
-    accumulateSummary(samples.data(), 1);
-
-    if (captureActive_.load(std::memory_order_acquire)) {
-        const int channel = captureChannel_.load(std::memory_order_relaxed);
-        if (channel >= 0 && channel < channelCount) {
-            std::lock_guard<std::mutex> lock(captureMutex_);
-            if (captureActive_.load(std::memory_order_relaxed))
-                captureSamples_.push_back(samples[static_cast<std::size_t>(channel)]);
+    {
+        // 同步等待的请求由等待线程自己取结果，这里不能抢先取走。
+        std::lock_guard<std::mutex> lock(syncCaptureMutex_);
+        const auto sync = syncCaptureIds_.find(captureId);
+        if (sync != syncCaptureIds_.end()) {
+            syncCaptureIds_.erase(sync);
+            return;
         }
     }
+
+    CaptureResult result;
+    if (!captureStore_.take(captureId, result))
+        return; // 已被同步调用方取走
+
+    if (result.ok) {
+        QVector<qint16> samples;
+        samples.reserve(static_cast<int>(result.samples.size()));
+        for (const std::int16_t value : result.samples)
+            samples.append(static_cast<qint16>(value));
+        emit sampleWindowReady(captureId, channel, samples);
+    } else {
+        emit sampleWindowFailed(captureId, result.error.isEmpty() ? error : result.error);
+    }
 }
 
 // =============================================================================
-// onScpiMeasurement：周期查询结果写入 CH0（其余通道保持 0）
-//
-// 复用 OPC UA 的入库逻辑；scale 把仪器单位换算成通道单位（V → mV 时填 1000）。
+// 自定义协议的 Info/Ack 帧：由收包 worker 解包后转发到主线程
 // =============================================================================
-void DeviceService::onScpiMeasurement(double value)
+void DeviceService::onCustomInfoFrame(quint16 seq, const QByteArray& text)
 {
-    if (!std::isfinite(value))
+    std::lock_guard<std::mutex> lock(ackMutex_);
+    if (seq != ackSeq_)
         return;
-    onOpcUaValues(QVector<double>{value * lastScpiScale_});
+    ackText_ = QString::fromUtf8(text).trimmed();
+    ackStatus_ = 0;
+    ackReceived_ = true;
+    ackCv_.notify_all();
+}
+
+void DeviceService::onCustomAckFrame(quint16 seq, quint8 status)
+{
+    std::lock_guard<std::mutex> lock(ackMutex_);
+    if (seq != ackSeq_)
+        return;
+    ackStatus_ = status;
+    ackReceived_ = true;
+    ackCv_.notify_all();
+}
+
+void DeviceService::onStatsSnapshot(const aegis::service::DeviceStats& stats)
+{
+    std::lock_guard<std::mutex> lock(statsMutex_);
+    statsCache_ = stats;
+}
+
+DeviceStats DeviceService::stats() const
+{
+    std::lock_guard<std::mutex> lock(statsMutex_);
+    return statsCache_;
+}
+
+void DeviceService::flushIngestSummary()
+{
+    if (ingest_ == nullptr || !thread_->isRunning())
+        return;
+    if (QThread::currentThread() == thread_)
+        return; // 已经在通信线程内，避免自投递死锁
+
+    QMetaObject::invokeMethod(ingest_, [worker = ingest_] { worker->flushSummary(); },
+                              Qt::BlockingQueuedConnection);
 }
 
 // =============================================================================
@@ -1535,18 +1820,23 @@ int DeviceService::sampleRateHz(const QString& linkId) const
         return 10; // 订阅发布周期 100ms
     case ConnectionMode::Scpi:
         return std::max(1, 1000 / std::max(1, lastScpiPollMs_)); // 按轮询周期
+    case ConnectionMode::Mqtt:
+        return std::max(1, lastMqttRateHz_); // 事件驱动，取配置的上报频率
+    case ConnectionMode::EthernetIp:
+        return std::max(1, lastEipRateHz_); // 1 / pollMs
     case ConnectionMode::CustomProtocol:
         break;
     }
     return config_.sampleRateHz; // 自定义协议取设备配置
 }
 
-// 链路健康：入站数据由主线程 onBytes 写入，这里也在界面线程读取，无需加锁。
+// 链路健康：入站时间由收包 worker 写入原子变量，界面线程直接读取。
 qint64 DeviceService::lastInboundAgeMs() const
 {
-    if (lastInboundMs_ <= 0)
+    const qint64 lastInbound = lastInboundMs_.load(std::memory_order_relaxed);
+    if (lastInbound <= 0)
         return -1;
-    return std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - lastInboundMs_);
+    return std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - lastInbound);
 }
 
 // =============================================================================

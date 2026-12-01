@@ -15,6 +15,9 @@
 #include "protocol/frame.h"       // 帧结构、采样率
 #include "protocol/frame_codec.h" // 帧编码/解码
 #include "protocol/modbus.h"      // Modbus TCP 请求解析/响应构造
+#include "servers/eip_server.h"   // EtherNet/IP 服务端
+#include "servers/mqtt_broker.h"  // MQTT Broker 服务端
+#include "sim_model.h"            // 各协议服务端共享的模拟量
 
 #ifdef AEGIS_HAS_OPCUA
 #include <open62541.h> // OPC UA 服务端
@@ -77,17 +80,30 @@ public:
         connect(&scpiServer_, &QTcpServer::newConnection,
                 this, &DeviceSimulator::onScpiConnection);
 
+        // 各协议服务端共享同一份模拟量：读当前设定值，写命令回写设定值。
+        aegis::sim::SimModel model;
+        model.voutMv = [this] { return static_cast<double>(voutMv_); };
+        model.ioutMa = [this] { return static_cast<double>(ioutMa_); };
+        model.setVoutMv = [this](double value) { voutMv_ = clamp16(value); };
+        model.setIoutMa = [this](double value) { ioutMa_ = clamp16(value); };
+        mqttBroker_.setModel(model);
+        eipServer_.setModel(model);
+
         // PreciseTimer：Windows 上会使用更高精度的计时器，减少 10ms 周期抖动。
         timer_.setTimerType(Qt::PreciseTimer);
         timer_.setInterval(kTickMs);
     }
 
-    // 开始监听：自定义协议、Modbus TCP、OPC UA、SCPI（端口为 0 表示不启动该服务）。
-    bool start(quint16 port, quint16 modbusPort, quint16 opcuaPort, quint16 scpiPort)
+    // 开始监听：自定义协议、Modbus TCP、OPC UA、SCPI、MQTT、EtherNet/IP
+    //（端口为 0 表示不启动该服务）。
+    bool start(quint16 port, quint16 modbusPort, quint16 opcuaPort, quint16 scpiPort,
+               quint16 mqttPort, quint16 eipPort)
     {
         modbusPort_ = modbusPort;
         opcuaPort_ = opcuaPort;
         scpiPort_ = scpiPort;
+        mqttPort_ = mqttPort;
+        eipPort_ = eipPort;
 
         const bool customOk = server_.listen(QHostAddress::Any, port);
         if (modbusPort_ != 0) {
@@ -101,6 +117,18 @@ public:
                 qInfo("SCPI 服务已启动: 0.0.0.0:%d", scpiPort_);
             else
                 qWarning("SCPI 端口 %d 监听失败", scpiPort_);
+        }
+        if (mqttPort_ != 0) {
+            if (mqttBroker_.listen(mqttPort_))
+                qInfo("MQTT Broker 已启动: 0.0.0.0:%d", mqttPort_);
+            else
+                qWarning("MQTT 端口 %d 监听失败", mqttPort_);
+        }
+        if (eipPort_ != 0) {
+            if (eipServer_.listen(eipPort_))
+                qInfo("EtherNet/IP 服务已启动: 0.0.0.0:%d", eipPort_);
+            else
+                qWarning("EtherNet/IP 端口 %d 监听失败", eipPort_);
         }
 
 #ifdef AEGIS_HAS_OPCUA
@@ -716,12 +744,16 @@ private:
     quint16 modbusPort_ = 0;           // 0 表示不启用 Modbus TCP
     quint16 opcuaPort_ = 0;            // 0 表示不启用 OPC UA
     quint16 scpiPort_ = 0;             // 0 表示不启用 SCPI
+    quint16 mqttPort_ = 0;             // 0 表示不启用 MQTT
+    quint16 eipPort_ = 0;              // 0 表示不启用 EtherNet/IP
 
     QTcpServer server_;                  // 自定义协议监听器
     QTcpServer modbusServer_;            // Modbus TCP 监听器
     QHash<QTcpSocket*, QByteArray> modbusBuffers_; // Modbus 连接的接收缓冲
     QTcpServer scpiServer_;              // SCPI 监听器
     QHash<QTcpSocket*, QByteArray> scpiBuffers_; // SCPI 连接的接收缓冲
+    aegis::sim::MqttBroker mqttBroker_;  // MQTT 3.1.1 Broker
+    aegis::sim::EipServer eipServer_;    // EtherNet/IP 适配器
     QTimer timer_;                       // 数据产生定时器
     QList<QTcpSocket*> clients_;         // 当前在线的客户端
     QHash<QTcpSocket*, FrameCodec*> codecs_; // 每个客户端对应的解码器
@@ -755,6 +787,8 @@ int main(int argc, char* argv[])
     quint16 modbusPort = 5020; // 502 需管理员权限，演示默认 5020
     quint16 opcuaPort = 4840;
     quint16 scpiPort = 5025; // SCPI-RAW 标准端口
+    quint16 mqttPort = 1883; // MQTT Broker 标准端口
+    quint16 eipPort = 44818; // EtherNet/IP 标准端口
     QString configPath;
 
     const QStringList args = app.arguments();
@@ -771,6 +805,10 @@ int main(int argc, char* argv[])
             opcuaPort = static_cast<quint16>(nextValue().toUShort());
         else if (arg == QLatin1String("--scpi-port"))
             scpiPort = static_cast<quint16>(nextValue().toUShort());
+        else if (arg == QLatin1String("--mqtt-port"))
+            mqttPort = static_cast<quint16>(nextValue().toUShort());
+        else if (arg == QLatin1String("--eip-port"))
+            eipPort = static_cast<quint16>(nextValue().toUShort());
         else if (arg == QLatin1String("--config"))
             configPath = nextValue();
     }
@@ -786,7 +824,7 @@ int main(int argc, char* argv[])
     }
 
     DeviceSimulator simulator(config);
-    if (!simulator.start(port, modbusPort, opcuaPort, scpiPort)) {
+    if (!simulator.start(port, modbusPort, opcuaPort, scpiPort, mqttPort, eipPort)) {
         qCritical("端口 %d 监听失败", port);
         return 1; // 非 0 退出码表示异常结束
     }

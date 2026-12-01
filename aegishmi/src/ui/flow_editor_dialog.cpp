@@ -228,14 +228,6 @@ void FlowEditorDialog::buildUi()
         "JS 条件表达式，false 时跳过本步；可用变量与 lastValue/lastOk"));
     gotoEdit_->setToolTip(QStringLiteral(
         "本步执行后跳转到指定步骤 id；配合条件可实现循环（有 5000 步保护）"));
-    expectCheck_->setToolTip(QStringLiteral("勾选后本步才有判定；不勾选只执行不判定"));
-    ackStatusSpin_->setToolTip(QStringLiteral("command 期望的应答状态码，0 表示成功"));
-    metricBox_->setToolTip(QStringLiteral("measure 使用的统计量"));
-    minEdit_->setToolTip(QStringLiteral("统计量下限；留空不判下限"));
-    maxEdit_->setToolTip(QStringLiteral("统计量上限；留空不判上限"));
-    unitEdit_->setToolTip(QStringLiteral("仅用于报告显示，不参与判定"));
-    versionEdit_->setToolTip(QStringLiteral("期望版本号（去空格后精确比对）"));
-    versionPatternEdit_->setToolTip(QStringLiteral("期望版本正则，与“期望版本”二选一"));
 
     form->addRow(QStringLiteral("命令"), cmdEdit_);
     form->addRow(QStringLiteral("链路"), linkEdit_);
@@ -269,6 +261,16 @@ void FlowEditorDialog::buildUi()
     versionEdit_->setPlaceholderText(QStringLiteral("例如 AegisSim,DMM,0001,1.0"));
     versionPatternEdit_ = new QLineEdit(propsGroup);
     versionPatternEdit_->setPlaceholderText(QStringLiteral("例如 .*,1\\.0$（与期望版本二选一）"));
+
+    // 判定相关字段的说明必须在控件创建之后再设置，否则是空指针解引用。
+    expectCheck_->setToolTip(QStringLiteral("勾选后本步才有判定；不勾选只执行不判定"));
+    ackStatusSpin_->setToolTip(QStringLiteral("command 期望的应答状态码，0 表示成功"));
+    metricBox_->setToolTip(QStringLiteral("measure 使用的统计量"));
+    minEdit_->setToolTip(QStringLiteral("统计量下限；留空不判下限"));
+    maxEdit_->setToolTip(QStringLiteral("统计量上限；留空不判上限"));
+    unitEdit_->setToolTip(QStringLiteral("仅用于报告显示，不参与判定"));
+    versionEdit_->setToolTip(QStringLiteral("期望版本号（去空格后精确比对）"));
+    versionPatternEdit_->setToolTip(QStringLiteral("期望版本正则，与“期望版本”二选一"));
 
     form->addRow(QString(), expectCheck_);
     form->addRow(QStringLiteral("应答状态码"), ackStatusSpin_);

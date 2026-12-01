@@ -3,19 +3,23 @@
 #include "core/chunk_ring_buffer.h" // 分块环形缓冲
 #include "core/device_config.h"     // 设备通道配置
 #include "protocol/frame.h"         // 协议常量
-#include "protocol/frame_codec.h"   // 帧解码器
+#include "service/device_stats.h"   // 运行统计快照
 #include "service/device_summary.h" // 1 秒摘要
+#include "service/ingest_worker.h"  // 收包/解包 worker 与采样结果槽
 #include "test/test_device.h"       // ITestDevice：测试引擎依赖的设备抽象
 
+#include <QJsonObject> // 协议专属参数（MQTT topic 等）
 #include <QObject>  // Qt 对象基类（信号槽）
 #include <QString>  // 日志/状态文本
 #include <QThread>  // 工作线程：承载 TCP 通信
 #include <QVector>  // Modbus 寄存器值
 
-#include <atomic>             // 原子变量：停止/采集标志、命令序号
+#include <atomic>             // 原子变量：连接状态、命令序号、链路活性
 #include <condition_variable> // 等待命令应答
 #include <cstdint>            // 定宽整数
-#include <mutex>              // 保护应答状态与采集缓冲
+#include <memory>             // 按需分配的环形缓冲
+#include <mutex>              // 保护应答状态与统计快照
+#include <set>                // 已取消的异步采样请求
 #include <vector>             // 采集到的采样值
 
 class QTimer; // 心跳定时器（定义在 .cpp，避免头文件引入 QtCore 细节）
@@ -26,6 +30,8 @@ class ModbusTcpClient; // Modbus TCP 主站
 class ModbusRtuClient; // Modbus RTU 主站（串口）
 class OpcUaClient;     // OPC UA 客户端
 class ScpiClient;      // SCPI 仪器客户端（TCP）
+class MqttClient;      // MQTT 3.1.1 客户端（TCP）
+class EipClient;       // EtherNet/IP CIP 显式报文客户端
 }
 
 namespace aegis::service {
@@ -37,40 +43,34 @@ enum class ConnectionMode {
     ModbusRtu,
     OpcUa,
     Scpi,
-};
-
-// 运行统计：界面每秒刷新一次，用来展示链路健康度。
-struct DeviceStats {
-    std::uint64_t frames = 0;    // 已解析的数据帧数
-    std::uint64_t crcErrors = 0; // CRC 校验错误次数
-    std::uint64_t blocks = 0;    // 已写入缓冲的采样点数
-    std::uint64_t dropped = 0;   // 环形缓冲满导致丢弃的采样点数
-    std::uint64_t bytes = 0;     // 累计接收字节数
+    Mqtt,
+    EthernetIp,
 };
 
 // =============================================================================
 // DeviceService —— 设备业务服务（核心协调者）
 //
 // 职责：
-//   1. 管理通信对象的生命周期与线程归属
-//   2. 接收原始字节，用 FrameCodec 解析成帧
-//   3. 把 DATA 帧按"数据块"写入 ChunkRingBuffer（每点不再是独立结构体）
-//   4. 维护统计信息，并通过信号通知界面
+//   1. 管理通信对象与收包 worker 的生命周期、线程归属、断线重连
+//   2. 向 IngestWorker 投递原始字节/寄存器/标量值，由 worker 完成解包与入库
+//   3. 维护命令应答的事务等待与超时
+//   4. 维护连接状态、统计快照，并通过信号通知界面
 //
 // 线程模型：
 //   - DeviceService 本身住在主线程（UI 线程）
-//   - TcpTransport 被 moveToThread 到 thread_，网络 IO 在子线程事件循环中执行
-//   - 子线程的信号以 Qt::QueuedConnection 投递回主线程，因此 onBytes() 在主线程执行
-//   - 这样 UI 不会被网络读写阻塞，同时业务逻辑无需加锁
-//
-// 通道数/采样率来自 core::DeviceConfig（默认读取 configs/devices/active.json）。
+//   - 各协议客户端与 IngestWorker 被 moveToThread 到 thread_
+//   - 入站数据在 thread_ 内同线程直连 IngestWorker，不再回主线程解包
+//   - 只有低频状态/摘要/统计信号以 QueuedConnection 回到主线程
 // =============================================================================
 class DeviceService : public QObject, public test::ITestDevice {
     Q_OBJECT
 
 public:
+    // ioThread 为 nullptr 时自建独占线程（测试/单设备兼容路径）；
+    // 传入 IoThreadPool 借出的线程时共享该线程，析构只释放引用、不退出事件循环。
     explicit DeviceService(QObject* parent = nullptr,
-                           const core::DeviceConfig& config = core::DeviceConfig::loadActive());
+                           const core::DeviceConfig& config = core::DeviceConfig::loadActive(),
+                           QThread* ioThread = nullptr);
     ~DeviceService() override;
 
     // 发起 TCP 连接（异步，结果通过 connectedChanged 信号通知）。
@@ -86,6 +86,10 @@ public:
     // scale 用于把仪器单位换算成通道单位（如 V → mV 填 1000）。
     void connectScpi(const QString& host, quint16 port, const QString& measureCommand,
                      int pollMs, double scale = 1.0);
+    // 以 MQTT 3.1.1 客户端模式连接：订阅数据/应答/版本主题，向命令主题发布设定值。
+    void connectMqtt(const QString& host, quint16 port, const QJsonObject& options);
+    // 以 EtherNet/IP（CIP 显式报文）连接：周期 Read Tag 采样，Write Tag 下发设定值。
+    void connectEip(const QString& host, quint16 port, const QJsonObject& options);
     // 链路不可用（如缺少厂商 VISA 驱动）：只记录日志并通知连接失败，
     // 不影响其它设备/链路的运行。
     void reportLinkUnavailable(const QString& reason);
@@ -110,11 +114,14 @@ public:
     const core::DeviceConfig& config() const { return config_; }
 
     // 暴露分块环形缓冲给界面消费。
-    // 返回指针而不是引用，是为了明确"生命周期由本对象管理，调用方只借用"。
-    core::ChunkRingBuffer* ring() { return &ring_; }
+    // 按需分配：首次访问才创建（只有被界面观察/测试的链路才占波形缓冲内存），
+    // 后台链路只要没人访问就只算摘要，不分配缓冲。
+    // 线程约定：只能在主线程调用（界面定时器/测试主线程）。
+    core::ChunkRingBuffer* ring();
+    bool hasRing() const { return ring_ != nullptr; }
 
-    // 只读统计信息。
-    const DeviceStats& stats() const { return stats_; }
+    // 统计快照（由收包 worker 每秒推送，这里返回值副本，可跨线程安全读取）。
+    DeviceStats stats() const;
 
     // ---- ITestDevice 实现（供测试引擎调用）----
     // 下发命令并同步等待应答；返回 false 表示超时/未连接。
@@ -130,9 +137,15 @@ public:
                    const QString& linkId = QString()) override;
 
     // 采集指定通道在 windowMs 内的所有采样点；函数内部阻塞到窗口结束。
+    // 线程约定：只允许在测试引擎/测试线程调用，禁止在 UI 线程调用（会阻塞界面）。
     // linkId 由 DeviceManager 的路由对象消费，单个 DeviceService 只负责自己那条链路。
     std::vector<std::int16_t> sampleWindow(int channel, int windowMs,
                                            const QString& linkId = QString()) override;
+
+    // 异步采样：立即返回 captureId，结果通过 sampleWindowReady/Failed 信号回主线程。
+    // windowMs 结束后由 worker 收尾；界面/日常点检使用该接口，避免阻塞 UI。
+    quint64 requestSampleWindow(int channel, int windowMs);
+    void cancelSampleWindow(quint64 captureId);
 
     // 实际采样率：自定义协议取设备配置，Modbus TCP 50Hz、RTU 20Hz、OPC UA 10Hz（订阅发布）。
     int sampleRateHz(const QString& linkId = QString()) const override;
@@ -149,32 +162,32 @@ signals:
     void logMessage(const QString& message);
     // 每满一秒的通道摘要（min/max/avg/count），供趋势存储。
     void summaryReady(const aegis::service::DeviceSummary& summary);
+    // 异步采样完成/失败（从收包线程转发到主线程）。
+    void sampleWindowReady(quint64 captureId, int channel, const QVector<qint16>& samples);
+    void sampleWindowFailed(quint64 captureId, const QString& reason);
 
 private slots:
-    // 处理一段新收到的字节（可能包含 0 帧、1 帧或多帧）。
-    void onBytes(const QByteArray& data);
-    // 收到一批 Modbus 寄存器值（地址 0 起，依次对应 CH0..CH5）。
-    void onModbusRegisters(const QVector<quint16>& registers);
     // 写操作完成（Modbus 写寄存器 / OPC UA 写节点），用于唤醒 sendCommand。
     void onWriteCompleted(quint16 transaction, bool ok, quint8 status);
     // Modbus 读保持寄存器完成（版本号），用于唤醒 queryText。
     void onModbusReadCompleted(quint16 transaction, bool ok, const QVector<quint16>& registers);
     // OPC UA 读字符串节点完成（版本号），用于唤醒 queryText。
     void onOpcUaReadCompleted(quint16 transaction, bool ok, const QString& text);
-    // OPC UA 节点值更新。
-    void onOpcUaValues(const QVector<double>& values);
     // SCPI 查询完成（transaction 为 0 表示周期轮询，不参与命令应答）。
     void onScpiQueryCompleted(quint16 transaction, bool ok, const QString& response);
-    // SCPI 周期查询解析出的测量值（仪器原始单位）。
-    void onScpiMeasurement(double value);
+    // 自定义协议的 Info/Ack 帧（由收包 worker 解包后转来），唤醒命令等待者。
+    void onCustomInfoFrame(quint16 seq, const QByteArray& text);
+    void onCustomAckFrame(quint16 seq, quint8 status);
+    // 收包 worker 每秒推送的统计快照。
+    void onStatsSnapshot(const aegis::service::DeviceStats& stats);
+    // 收包 worker 完成一次采样窗口。
+    void onIngestCaptureFinished(quint64 captureId, int channel, bool ok, const QString& error);
 
 private:
-    // 把一块交叠采样写入环形缓冲；超过单块上限时自动拆分。
-    bool pushChunk(std::uint32_t timestampMs, float startSec,
-                   const std::int16_t* interleaved, int pointCount);
-
-    // 按通道 gain/offset 做线性校准（原地修改）。
-    void applyCalibration(std::vector<std::int16_t>& samples) const;
+    // 让收包 worker 输出不完整的一秒摘要（断线/析构时调用）。
+    void flushIngestSummary();
+    // 共享线程析构：在通信线程内摘除所有对象并停用波形缓冲，避免悬空回调。
+    void shutdownSharedThread();
 
     // 断线自动重连：安排一次重试（token 用于取消过期定时器）。
     void scheduleReconnect();
@@ -189,31 +202,38 @@ private:
     void startHeartbeat();
     void stopHeartbeat();
     void sendHeartbeat();
-    // 记录"最近一次收到数据"的时间（各入站槽函数开头调用）。
-    void touchInbound();
-
-    // ---- 1 秒摘要聚合 ----
-    // 每处理一批采样调用一次；跨秒时自动输出上一秒的摘要。
-    void accumulateSummary(const std::int16_t* interleaved, int pointCount);
-    // 输出当前不完整的一秒（断线/析构时调用，避免丢最后一秒）。
-    void flushSummary();
 
     core::DeviceConfig config_; // 通道数/采样率/通道名
 
-    QThread thread_;                                    // 通信工作线程
+    QThread* thread_ = nullptr;                         // 通信线程（自建独占 / 线程池借用）
+    bool borrowedThread_ = false;                       // true：来自 IoThreadPool，析构只释放引用
+    IngestWorker* ingest_ = nullptr;                    // 收包/解包/摘要/采集（归属通信线程）
+    CaptureStore captureStore_;                         // 采样窗口结果槽（worker 写，主线程/引擎线程读）
     infra::TcpTransport* transport_ = nullptr;          // 自定义协议通信对象（归属 thread_）
     infra::ModbusTcpClient* modbus_ = nullptr;          // Modbus TCP 主站（归属 thread_）
     infra::ModbusRtuClient* rtu_ = nullptr;             // Modbus RTU 主站（归属 thread_）
     infra::OpcUaClient* opcua_ = nullptr;               // OPC UA 客户端（归属 thread_）
     infra::ScpiClient* scpi_ = nullptr;                 // SCPI 仪器客户端（归属 thread_）
+    infra::MqttClient* mqtt_ = nullptr;                 // MQTT 客户端（归属 thread_）
+    infra::EipClient* eip_ = nullptr;                   // EtherNet/IP 客户端（归属 thread_）
     std::atomic<ConnectionMode> mode_{ConnectionMode::CustomProtocol};
-    qint64 modbusStartMs_ = 0;                          // Modbus 会话起始时间（用于生成相对时间轴）
-    protocol::FrameCodec codec_;                        // 帧解码器（只被 onBytes 使用，故无需加锁）
     // 分块缓冲：单块最多 512 点，256 个槽位（约 2.5 秒 @10kHz）。
-    // 32 通道时约 8 MB，6 通道时约 1.5 MB。
-    core::ChunkRingBuffer ring_;
-    DeviceStats stats_;                                 // 运行统计
+    // 32 通道时约 8 MB，6 通道时约 1.5 MB。按需分配（见 ring()）。
+    std::unique_ptr<core::ChunkRingBuffer> ring_;
+    std::atomic<core::ChunkRingBuffer*> ringPtr_{nullptr}; // worker 读取的发布指针
     std::atomic<bool> connected_{false};                // 当前连接状态（跨线程读取）
+
+    // ---- 统计快照（worker 每秒写入，主线程读取）----
+    mutable std::mutex statsMutex_;
+    DeviceStats statsCache_;
+
+    // ---- 异步采样请求 ----
+    std::atomic<quint64> nextCaptureId_{1};
+    std::set<quint64> canceledCaptures_; // 主线程私有：已取消的异步请求
+    // 同步等待中的采样 id：主线程收到 captureFinished 时跳过取走，
+    // 由等待线程自行取数，避免两边竞争同一个结果。
+    std::mutex syncCaptureMutex_;
+    std::set<quint64> syncCaptureIds_;
 
     // ---- 命令应答等待 ----
     std::atomic<std::uint16_t> nextSeq_{1}; // 命令帧序号
@@ -224,22 +244,9 @@ private:
     quint8 ackStatus_ = 0xFF;               // 应答状态码
     QString ackText_;                       // 文本应答（Info 帧 / SCPI 查询结果）
 
-    // ---- 采样窗口采集 ----
-    std::atomic<bool> captureActive_{false}; // 是否正在采集
-    std::atomic<int> captureChannel_{-1};    // 采哪个通道
-    std::mutex captureMutex_;                // 保护采集缓冲
-    std::vector<std::int16_t> captureSamples_; // 采集到的原始采样值
-
-    // ---- 1 秒摘要累加器（仅主线程访问）----
-    qint64 summarySec_ = -1;          // 当前正在累计的秒（Unix 秒）
-    QVector<double> summarySum_;      // 各通道累加和
-    QVector<int> summaryCount_;       // 各通道样点数
-    QVector<int> summaryMin_;         // 各通道最小值
-    QVector<int> summaryMax_;         // 各通道最大值
-
     // ---- 自动重连与报文诊断 ----
     bool autoReconnect_ = true;
-    bool hexLogging_ = false;
+    std::atomic<bool> hexLogging_{false}; // worker 读取，主线程写入
     bool manualDisconnect_ = false;
     bool reconnectPending_ = false;   // 已有一次重连在排队，避免重复定时
     int reconnectAttempt_ = 0;
@@ -252,11 +259,15 @@ private:
     QString lastEndpoint_;
     QString lastScpiQuery_ = QStringLiteral("MEAS:VOLT:DC?");
     int lastScpiPollMs_ = 100;
-    double lastScpiScale_ = 1.0;
+    std::atomic<double> lastScpiScale_{1.0};
+    QJsonObject lastMqttOptions_;
+    int lastMqttRateHz_ = 10;
+    QJsonObject lastEipOptions_;
+    int lastEipRateHz_ = 10;
 
     // ---- 心跳 ----
     QTimer* heartbeatTimer_ = nullptr; // 周期检查（归属主线程）
-    qint64 lastInboundMs_ = 0;         // 最近一次收到数据的时间（ms）
+    std::atomic<qint64> lastInboundMs_{0}; // 最近一次收到数据的时间（worker 写，主线程读）
     int heartbeatIntervalMs_ = 5000;   // 心跳周期
     int heartbeatTimeoutMs_ = 15000;   // 无入站数据判定超时
 };

@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "devices": [
+    {
+      "id": "mqtt1",
+      "name": "MQTT 电源模块",
+      "protocol": "mqtt",
+      "host": "127.0.0.1",
+      "port": 1883,
+      "config": "active.json",
+      "autoConnect": true,
+      "options": {
+        "dataTopic": "aegis/data",
+        "cmdTopic": "aegis/cmd",
+        "ackTopic": "aegis/ack",
+        "versionTopic": "aegis/version",
+        "qos": 1,
+        "sampleHz": 10
+      }
+    },
+    {
+      "id": "eip1",
+      "name": "EtherNet/IP 电源模块",
+      "protocol": "ethernetIp",
+      "host": "127.0.0.1",
+      "port": 44818,
+      "config": "active.json",
+      "autoConnect": true,
+      "options": {
+        "pollMs": 100,
+        "tags": ["CH0", "CH1"],
+        "tagVout": "Aegis.Vout",
+        "tagIout": "Aegis.Iout",
+        "tagReset": "Aegis.Reset",
+        "tagVersion": "Aegis.Version"
+      }
+    }
+  ]
+}

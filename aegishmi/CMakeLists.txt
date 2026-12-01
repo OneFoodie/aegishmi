@@ -80,6 +80,51 @@ else()
 endif()
 
 # =============================================================================
+# 第三方依赖：libmodbus（Modbus TCP/RTU，LGPL-2.1-or-later）
+# 源码放在 third_party/libmodbus（由 scripts/fetch_libmodbus.ps1 下载）。
+# 仓库未内置 CMake，这里按官方源码清单直接构建共享库：LGPL 要求动态链接，
+# 且不修改上游代码，只借用其 win32/config.h 与版本模板生成构建头文件。
+# 未放置源码时自动关闭 Modbus 适配层，其余功能不受影响。
+# =============================================================================
+set(AEGIS_LIBMODBUS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libmodbus)
+if(EXISTS ${AEGIS_LIBMODBUS_DIR}/src/modbus.c)
+    enable_language(C)
+    set(AEGIS_LIBMODBUS_GEN ${CMAKE_BINARY_DIR}/libmodbus-generated)
+    file(MAKE_DIRECTORY ${AEGIS_LIBMODBUS_GEN})
+    set(LIBMODBUS_VERSION "3.1.12")
+    set(LIBMODBUS_VERSION_MAJOR 3)
+    set(LIBMODBUS_VERSION_MINOR 1)
+    set(LIBMODBUS_VERSION_MICRO 12)
+    configure_file(${AEGIS_LIBMODBUS_DIR}/src/win32/config.h.win32
+                   ${AEGIS_LIBMODBUS_GEN}/config.h @ONLY)
+    configure_file(${AEGIS_LIBMODBUS_DIR}/src/modbus-version.h.in
+                   ${AEGIS_LIBMODBUS_GEN}/modbus-version.h @ONLY)
+    add_library(modbus SHARED
+        ${AEGIS_LIBMODBUS_DIR}/src/modbus.c
+        ${AEGIS_LIBMODBUS_DIR}/src/modbus-data.c
+        ${AEGIS_LIBMODBUS_DIR}/src/modbus-rtu.c
+        ${AEGIS_LIBMODBUS_DIR}/src/modbus-tcp.c
+    )
+    target_include_directories(modbus
+        PUBLIC ${AEGIS_LIBMODBUS_DIR}/src ${AEGIS_LIBMODBUS_GEN})
+    if(WIN32)
+        # FD_SETSIZE：Windows 的 SOCKET 句柄可能超过默认值 64，
+        # libmodbus 连接前会做 ctx->s >= FD_SETSIZE 检查并直接返回 EINVAL，
+        # 这里扩大 fd_set 容量，避免句柄编号较大时连接被误判失败。
+        target_compile_definitions(modbus PRIVATE _WIN32_WINNT=0x0601 FD_SETSIZE=1024)
+        target_link_libraries(modbus PRIVATE ws2_32)
+    endif()
+    if(NOT MSVC)
+        target_compile_options(modbus PRIVATE -Wno-unused-parameter)
+    endif()
+    set(AEGIS_HAS_LIBMODBUS ON)
+    message(STATUS "Modbus enabled (libmodbus ${LIBMODBUS_VERSION}, shared)")
+else()
+    set(AEGIS_HAS_LIBMODBUS OFF)
+    message(STATUS "libmodbus not found, Modbus adapter disabled")
+endif()
+
+# =============================================================================
 # 核心静态库 aegis_core
 # 作用：把"与界面无关"的代码（协议解析、环形缓冲、通信、业务服务）编译成一个库，
 #       供上位机、模拟器、单元测试共同复用。静态库会被直接链接进最终 exe。
@@ -87,11 +132,17 @@ endif()
 add_library(aegis_core STATIC
     src/protocol/crc16.cpp
     src/protocol/crc16.h
+    src/protocol/eip_cip.cpp
+    src/protocol/eip_cip.h
+    src/protocol/eip_identity.cpp
+    src/protocol/eip_identity.h
     src/protocol/frame.h
     src/protocol/frame_codec.cpp
     src/protocol/frame_codec.h
     src/protocol/modbus.cpp
     src/protocol/modbus.h
+    src/protocol/mqtt_packet.cpp
+    src/protocol/mqtt_packet.h
     src/core/spsc_ring_buffer.h
     src/core/chunk_ring_buffer.h
     src/core/device_config.cpp
@@ -114,12 +165,26 @@ add_library(aegis_core STATIC
     src/infra/scpi_transport.h
     src/infra/scpi_client.cpp
     src/infra/scpi_client.h
+    src/infra/mqtt_client.cpp
+    src/infra/mqtt_client.h
+    src/infra/eip_client.cpp
+    src/infra/eip_client.h
     src/infra/serial_transport.cpp
     src/infra/serial_transport.h
     src/service/device_service.cpp
     src/service/device_service.h
+    src/service/device_stats.h
+    src/service/io_thread_pool.cpp
+    src/service/io_thread_pool.h
+    src/service/ingest_worker.cpp
+    src/service/ingest_worker.h
     src/service/device_manager.cpp
     src/service/device_manager.h
+    src/service/discovery_service.cpp
+    src/service/discovery_service.h
+    src/service/protocol_driver.h
+    src/service/protocol_registry.cpp
+    src/service/protocol_registry.h
     src/service/device_summary.h
     src/service/alarm_monitor.cpp
     src/service/alarm_monitor.h
@@ -170,6 +235,15 @@ target_compile_definitions(aegis_core PUBLIC AEGIS_VERSION="${PROJECT_VERSION}")
 if(AEGIS_HAS_OPCUA)
     target_link_libraries(aegis_core PUBLIC open62541)
     target_compile_definitions(aegis_core PUBLIC AEGIS_HAS_OPCUA=1)
+endif()
+
+# Modbus：libmodbus 动态库 + 适配层（宏让协议注册表按需注册驱动）。
+if(AEGIS_HAS_LIBMODBUS)
+    target_sources(aegis_core PRIVATE
+        src/infra/backends/modbus_tcp_protocol_client.cpp
+        src/infra/backends/modbus_tcp_protocol_client.h)
+    target_link_libraries(aegis_core PUBLIC modbus)
+    target_compile_definitions(aegis_core PUBLIC AEGIS_HAS_LIBMODBUS=1)
 endif()
 
 # =============================================================================
@@ -233,8 +307,14 @@ target_link_libraries(aegis_hmi PRIVATE aegis_core Qt6::Widgets)
 # =============================================================================
 qt_add_executable(aegis_sim
     simulator/main.cpp
+    simulator/sim_model.h
+    simulator/servers/mqtt_broker.cpp
+    simulator/servers/mqtt_broker.h
+    simulator/servers/eip_server.cpp
+    simulator/servers/eip_server.h
 )
 target_link_libraries(aegis_sim PRIVATE aegis_core)
+target_include_directories(aegis_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/simulator)
 
 # =============================================================================
 # 多语言（SY-06）：把 translations/*.ts 编译成 build/bin/translations/*.qm。
@@ -319,6 +399,49 @@ qt_add_executable(tst_scpi
 )
 target_link_libraries(tst_scpi PRIVATE aegis_core Qt6::Test)
 add_test(NAME tst_scpi COMMAND tst_scpi)
+
+# MQTT 3.1.1：编解码 + 进程内 Broker 的订阅/发布/QoS1/断线
+qt_add_executable(tst_mqtt
+    tests/tst_mqtt.cpp
+    simulator/servers/mqtt_broker.cpp
+    simulator/servers/mqtt_broker.h
+)
+target_include_directories(tst_mqtt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/simulator)
+target_link_libraries(tst_mqtt PRIVATE aegis_core Qt6::Test)
+add_test(NAME tst_mqtt COMMAND tst_mqtt)
+
+# EtherNet/IP：CIP 编解码 + 进程内适配器（会话/读标签/写标签）
+qt_add_executable(tst_eip
+    tests/tst_eip.cpp
+    simulator/servers/eip_server.cpp
+    simulator/servers/eip_server.h
+)
+target_include_directories(tst_eip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/simulator)
+target_link_libraries(tst_eip PRIVATE aegis_core Qt6::Test)
+add_test(NAME tst_eip COMMAND tst_eip)
+
+# 发现式入网：EIP ListIdentity 解析、SCPI/Modbus/MQTT 探测、去重/取消、fleet.d 原子写
+qt_add_executable(tst_discovery
+    tests/tst_discovery.cpp
+)
+target_link_libraries(tst_discovery PRIVATE aegis_core Qt6::Test)
+add_test(NAME tst_discovery COMMAND tst_discovery)
+
+# 协议驱动注册表：静态注册/查找/能力、SCPI Local 驱动（只读、轮询、文本查询）
+qt_add_executable(tst_protocol_registry
+    tests/tst_protocol_registry.cpp
+)
+target_link_libraries(tst_protocol_registry PRIVATE aegis_core Qt6::Test)
+add_test(NAME tst_protocol_registry COMMAND tst_protocol_registry)
+
+# Modbus TCP 驱动：libmodbus 适配层（注册、轮询、写入、未支持操作）——仅在依赖存在时构建
+if(AEGIS_HAS_LIBMODBUS)
+    qt_add_executable(tst_modbus_driver
+        tests/tst_modbus_driver.cpp
+    )
+    target_link_libraries(tst_modbus_driver PRIVATE aegis_core Qt6::Test)
+    add_test(NAME tst_modbus_driver COMMAND tst_modbus_driver)
+endif()
 
 # MES 上传：进程内 HTTP 假服务端 + outbox 重试
 qt_add_executable(tst_mes

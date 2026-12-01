@@ -2,6 +2,7 @@
 #include <QtTest>
 
 #include <QElapsedTimer>
+#include <QDir>
 #include <QFile>
 #include <QHash>
 #include <QHostAddress>
@@ -334,6 +335,7 @@ private slots:
     void managerSupportsTwoLinks();
     void managerLinkHealthAndSamplingRoute();
     void loadsFleetWithLinksAndLegacy();
+    void reloadFleetDiffs();
     void emitsSecondSummaries();
     void engineRunsFlowEndToEnd();
     void modbusPollerProducesSamples();
@@ -732,6 +734,58 @@ void TstDeviceService::loadsFleetWithLinksAndLegacy()
     QCOMPARE(manager->spec(QStringLiteral("multi")).protocol, QStringLiteral("custom"));
     QCOMPARE(manager->linkSpec(QStringLiteral("multi"), QStringLiteral("aux")).protocol,
              QStringLiteral("scpi"));
+}
+
+// =============================================================================
+// fleet.d 热加载：目录模式下按设备 id 做增/改/删 diff。
+// 未变化的设备必须保持原 DeviceService 对象（不断开、不重建）。
+// =============================================================================
+void TstDeviceService::reloadFleetDiffs()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dirPath = dir.path();
+
+    auto writeDevice = [&dirPath](const QString& name, const QByteArray& json) {
+        QFile file(QDir(dirPath).filePath(name));
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            return false;
+        const bool ok = file.write(json) == json.size();
+        file.close();
+        return ok;
+    };
+
+    QVERIFY(writeDevice(QStringLiteral("devA.json"),
+                        R"({"id":"devA","name":"A","protocol":"custom",)"
+                        R"("host":"127.0.0.1","port":19527})"));
+
+    auto manager = std::make_unique<service::DeviceManager>();
+    QVERIFY(manager->loadFleet(dirPath));
+    QCOMPARE(manager->ids(), QStringList({QStringLiteral("devA")}));
+    service::DeviceService* serviceA = manager->device(QStringLiteral("devA"));
+    QVERIFY(serviceA != nullptr);
+
+    // 新增：目录里出现新设备文件。
+    QVERIFY(writeDevice(QStringLiteral("devB.json"),
+                        R"({"id":"devB","name":"B","protocol":"custom",)"
+                        R"("host":"127.0.0.1","port":19528})"));
+    QVERIFY(manager->reloadFleet());
+    QCOMPARE(manager->ids().size(), 2);
+    QCOMPARE(manager->device(QStringLiteral("devA")), serviceA); // 未变化不重建
+
+    // 修改：devA 改名（仅显示信息变化），不应重建链路对象。
+    QVERIFY(writeDevice(QStringLiteral("devA.json"),
+                        R"({"id":"devA","name":"A2","protocol":"custom",)"
+                        R"("host":"127.0.0.1","port":19527})"));
+    QVERIFY(manager->reloadFleet());
+    QCOMPARE(manager->spec(QStringLiteral("devA")).name, QStringLiteral("A2"));
+    QCOMPARE(manager->device(QStringLiteral("devA")), serviceA);
+
+    // 删除：devB 文件被移除，设备从管理器消失。
+    QVERIFY(QFile::remove(QDir(dirPath).filePath(QStringLiteral("devB.json"))));
+    QVERIFY(manager->reloadFleet());
+    QVERIFY(!manager->contains(QStringLiteral("devB")));
+    QCOMPARE(manager->ids(), QStringList({QStringLiteral("devA")}));
 }
 
 // 每秒摘要：收到的数据应聚合成 6 通道的 min/max/avg/count。
