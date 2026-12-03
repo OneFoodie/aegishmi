@@ -78,6 +78,8 @@ StepAction parseAction(const QString& text)
         return StepAction::SubFlow;
     if (text == QLatin1String("prompt"))
         return StepAction::Prompt;
+    if (text == QLatin1String("motion"))
+        return StepAction::Motion;
     return StepAction::Unknown; // 交给校验器报错，这里不直接失败
 }
 
@@ -242,6 +244,18 @@ TestStep parseStep(const QJsonObject& object, const QString& path,
     if (step.promptText.isEmpty())
         step.promptText = step.params.value(QStringLiteral("message")).toString();
     step.promptTimeoutMs = toInt(step.params.value(QStringLiteral("timeoutMs")), 0);
+
+    // motion：实时闭环运动控制参数（缺省值与 control/motion_types.h 一致）。
+    step.axis = toInt(step.params.value(QStringLiteral("axis")), 0);
+    step.target = toInt(step.params.value(QStringLiteral("target")), 0);
+    step.maxVelocity = toInt(step.params.value(QStringLiteral("maxVelocity")), 20000);
+    step.maxAccel = toInt(step.params.value(QStringLiteral("maxAccel")), 100000);
+    step.maxJerk = toInt(step.params.value(QStringLiteral("maxJerk")), 1000000);
+    step.tolerance = toInt(step.params.value(QStringLiteral("tolerance")), 20);
+    step.settleMs = toInt(step.params.value(QStringLiteral("settleMs")), 200);
+    // torqueMode 允许写成布尔或字符串（变量替换后数字/布尔可能变成文本）。
+    const QString torqueText = valueToText(step.params.value(QStringLiteral("torqueMode")));
+    step.torqueMode = torqueText.isEmpty() || torqueText != QLatin1String("false");
 
     if (object.contains(QStringLiteral("expect")))
         step.expect = parseExpect(object.value(QStringLiteral("expect")),

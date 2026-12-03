@@ -85,6 +85,7 @@ private:
 
     QHash<QString, double> cycleValues_;
     int cycleRemaining_ = 0;
+    qint64 cycleStartedMs_ = 0; // 本轮轮询起始时刻（用于超时保护）
 };
 
 } // namespace aegis::infra

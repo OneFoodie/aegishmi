@@ -143,6 +143,12 @@ add_library(aegis_core STATIC
     src/protocol/modbus.h
     src/protocol/mqtt_packet.cpp
     src/protocol/mqtt_packet.h
+    src/control/pid.h
+    src/control/trajectory.cpp
+    src/control/trajectory.h
+    src/control/motion_types.h
+    src/control/motion_controller.cpp
+    src/control/motion_controller.h
     src/core/spsc_ring_buffer.h
     src/core/chunk_ring_buffer.h
     src/core/device_config.cpp
@@ -228,6 +234,11 @@ target_include_directories(aegis_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # PUBLIC：链接 aegis_core 的目标会自动继承这些 Qt 依赖，无需重复声明。
 target_link_libraries(aegis_core PUBLIC Qt6::Core Qt6::Network Qt6::SerialPort Qt6::Sql Qt6::Qml)
 
+# 实时控制线程用 timeBeginPeriod(1) 把 Windows 定时器精度提到 1ms（winmm 提供）。
+if(WIN32)
+    target_link_libraries(aegis_core PUBLIC winmm)
+endif()
+
 # 程序版本号：由 project(... VERSION) 统一生成，界面/版本检测共用同一来源。
 target_compile_definitions(aegis_core PUBLIC AEGIS_VERSION="${PROJECT_VERSION}")
 
@@ -250,8 +261,8 @@ endif()
 # 上位机主程序 aegis_hmi
 # WIN32 关键字表示生成"窗口子系统"程序：双击运行时不会弹出黑色控制台窗口。
 # =============================================================================
-qt_add_executable(aegis_hmi WIN32
-    src/app/main.cpp
+# 界面源文件清单：主程序与 UI 冒烟测试共用，避免两处维护漂移。
+set(AEGIS_UI_SOURCES
     src/ui/alarm_page.cpp
     src/ui/alarm_page.h
     src/ui/approval_dialog.cpp
@@ -297,6 +308,11 @@ qt_add_executable(aegis_hmi WIN32
     src/ui/work_order_dialog.cpp
     src/ui/work_order_dialog.h
 )
+
+qt_add_executable(aegis_hmi WIN32
+    src/app/main.cpp
+    ${AEGIS_UI_SOURCES}
+)
 # PRIVATE：这些依赖只给 aegis_hmi 自己用，不向外传播。
 target_link_libraries(aegis_hmi PRIVATE aegis_core Qt6::Widgets)
 
@@ -308,6 +324,8 @@ target_link_libraries(aegis_hmi PRIVATE aegis_core Qt6::Widgets)
 qt_add_executable(aegis_sim
     simulator/main.cpp
     simulator/sim_model.h
+    simulator/fleet_server.cpp
+    simulator/fleet_server.h
     simulator/servers/mqtt_broker.cpp
     simulator/servers/mqtt_broker.h
     simulator/servers/eip_server.cpp
@@ -365,6 +383,13 @@ qt_add_executable(tst_engine
 )
 target_link_libraries(tst_engine PRIVATE aegis_core Qt6::Test)
 add_test(NAME tst_engine COMMAND tst_engine)
+
+# 实时闭环运动控制：轨迹生成 + PID + 控制器状态机（进程内，不依赖真实设备）
+qt_add_executable(tst_motion
+    tests/tst_motion.cpp
+)
+target_link_libraries(tst_motion PRIVATE aegis_core Qt6::Test)
+add_test(NAME tst_motion COMMAND tst_motion)
 
 # 设备服务与引擎的集成测试（进程内假设备，不依赖模拟器进程）
 qt_add_executable(tst_deviceservice
@@ -498,6 +523,15 @@ qt_add_executable(tst_report
 target_link_libraries(tst_report PRIVATE aegis_core Qt6::Test Qt6::Widgets)
 add_test(NAME tst_report COMMAND tst_report)
 set_tests_properties(tst_report PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+# 界面按钮冒烟：离屏构建真实主窗口，逐个点击按钮验证响应不崩溃
+qt_add_executable(tst_ui_smoke
+    tests/tst_ui_smoke.cpp
+    ${AEGIS_UI_SOURCES}
+)
+target_link_libraries(tst_ui_smoke PRIVATE aegis_core Qt6::Test Qt6::Widgets)
+add_test(NAME tst_ui_smoke COMMAND tst_ui_smoke)
+set_tests_properties(tst_ui_smoke PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # 性能基准：解码吞吐 + 环形缓冲开销（输出到控制台，供性能报告引用）
 qt_add_executable(aegis_bench

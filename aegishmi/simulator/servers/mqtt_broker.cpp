@@ -36,8 +36,23 @@ bool MqttBroker::listen(quint16 port)
 
     retained_.insert(QStringLiteral("aegis/version"),
                      QByteArrayLiteral("AegisSim,MQTT,1.0"));
+    // 发现扫描订阅 aegis/discovery/+：保留一条设备自报，使 Broker 可被扫描识别。
+    const QString discovery =
+        QStringLiteral("{\"vendor\":\"%1\",\"model\":\"%2\",\"serial\":\"%3\","
+                       "\"version\":\"%4\"}")
+            .arg(vendor_, modelName_, serial_, version_);
+    retained_.insert(QStringLiteral("aegis/discovery/aegis-sim"), discovery.toUtf8());
     publishTimer_->start();
     return true;
+}
+
+void MqttBroker::setIdentity(const QString& vendor, const QString& model,
+                             const QString& serial, const QString& version)
+{
+    vendor_ = vendor;
+    modelName_ = model;
+    serial_ = serial;
+    version_ = version;
 }
 
 quint16 MqttBroker::port() const

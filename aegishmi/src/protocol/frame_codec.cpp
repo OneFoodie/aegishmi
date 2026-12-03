@@ -263,4 +263,96 @@ bool decodeAckPayload(const std::vector<std::uint8_t>& payload, AckPayload& out)
     return true;
 }
 
+// =============================================================================
+// 流式设定值 / 反馈负载编解码（固定 19 字节，小端）
+// =============================================================================
+
+namespace {
+
+// 小端写入 32 位（有符号/无符号共用位型）。
+void putU32(std::vector<std::uint8_t>& out, std::uint32_t value)
+{
+    out.push_back(static_cast<std::uint8_t>(value & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((value >> 24) & 0xFF));
+}
+
+void putU16(std::vector<std::uint8_t>& out, std::uint16_t value)
+{
+    out.push_back(static_cast<std::uint8_t>(value & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFF));
+}
+
+std::uint32_t getU32(const std::vector<std::uint8_t>& payload, std::size_t offset)
+{
+    return static_cast<std::uint32_t>(payload[offset]) |
+           (static_cast<std::uint32_t>(payload[offset + 1]) << 8) |
+           (static_cast<std::uint32_t>(payload[offset + 2]) << 16) |
+           (static_cast<std::uint32_t>(payload[offset + 3]) << 24);
+}
+
+std::uint16_t getU16(const std::vector<std::uint8_t>& payload, std::size_t offset)
+{
+    return static_cast<std::uint16_t>(payload[offset] | (payload[offset + 1] << 8));
+}
+
+} // namespace
+
+std::vector<std::uint8_t> encodeSetpointPayload(const SetpointPayload& payload)
+{
+    // streamSeq(4) + tUs(4) + axis(1) + mode(1) + value(4) + ff(4) + flags(1) = 19
+    std::vector<std::uint8_t> out;
+    out.reserve(19);
+    putU32(out, payload.streamSeq);
+    putU32(out, payload.tUs);
+    out.push_back(payload.axis);
+    out.push_back(static_cast<std::uint8_t>(payload.mode));
+    putU32(out, static_cast<std::uint32_t>(payload.value));
+    putU32(out, static_cast<std::uint32_t>(payload.ff));
+    out.push_back(payload.flags);
+    return out;
+}
+
+std::vector<std::uint8_t> encodeFeedbackPayload(const FeedbackPayload& payload)
+{
+    // streamSeq(4) + tUs(4) + pos(4) + vel(4) + current(2) + status(1) = 19
+    std::vector<std::uint8_t> out;
+    out.reserve(19);
+    putU32(out, payload.streamSeq);
+    putU32(out, payload.tUs);
+    putU32(out, static_cast<std::uint32_t>(payload.pos));
+    putU32(out, static_cast<std::uint32_t>(payload.vel));
+    putU16(out, static_cast<std::uint16_t>(payload.current));
+    out.push_back(payload.status);
+    return out;
+}
+
+bool decodeSetpointPayload(const std::vector<std::uint8_t>& payload, SetpointPayload& out)
+{
+    if (payload.size() < 19)
+        return false;
+    out.streamSeq = getU32(payload, 0);
+    out.tUs = getU32(payload, 4);
+    out.axis = payload[8];
+    out.mode = static_cast<StreamMode>(payload[9]);
+    out.value = static_cast<std::int32_t>(getU32(payload, 10));
+    out.ff = static_cast<std::int32_t>(getU32(payload, 14));
+    out.flags = payload[18];
+    return true;
+}
+
+bool decodeFeedbackPayload(const std::vector<std::uint8_t>& payload, FeedbackPayload& out)
+{
+    if (payload.size() < 19)
+        return false;
+    out.streamSeq = getU32(payload, 0);
+    out.tUs = getU32(payload, 4);
+    out.pos = static_cast<std::int32_t>(getU32(payload, 8));
+    out.vel = static_cast<std::int32_t>(getU32(payload, 12));
+    out.current = static_cast<std::int16_t>(getU16(payload, 16));
+    out.status = payload[18];
+    return true;
+}
+
 } // namespace aegis::protocol

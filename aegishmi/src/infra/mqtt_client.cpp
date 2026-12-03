@@ -2,6 +2,7 @@
 
 #include <QAbstractSocket>
 #include <QCoreApplication>
+#include <QDebug>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -154,9 +155,11 @@ void MqttClient::onReadyRead()
     while (protocol::mqtt::takeFrame(buffer_, frame))
         handleFrame(frame);
 
-    // 防御异常对端：单连接缓冲不允许无限增长。
-    if (buffer_.size() > 1024 * 1024)
+    // 防御异常对端：单连接缓冲不允许无限增长（正常报文不会超过 1MB）。
+    if (buffer_.size() > 1024 * 1024) {
+        qWarning() << "MqttClient: 入站缓冲超过 1MB，丢弃残留字节";
         buffer_.clear();
+    }
 }
 
 void MqttClient::onKeepAlive()

@@ -17,6 +17,7 @@
 #include "protocol/modbus.h"      // Modbus TCP 请求解析/响应构造
 #include "servers/eip_server.h"   // EtherNet/IP 服务端
 #include "servers/mqtt_broker.h"  // MQTT Broker 服务端
+#include "fleet_server.h"         // 1000 台虚拟设备集群（自定义协议端口段）
 #include "sim_model.h"            // 各协议服务端共享的模拟量
 
 #ifdef AEGIS_HAS_OPCUA
@@ -545,6 +546,41 @@ private:
             response.append(static_cast<char>(function));
             appendU16(address);
             appendU16(value);
+        } else if (function == 0x2B) {
+            // FC43/MEI 14：Read Device Identification（发现扫描用，只读）。
+            if (frame.size() < 11)
+                return;
+            const std::uint8_t mei = static_cast<std::uint8_t>(d[8]);
+            const std::uint8_t readCode = static_cast<std::uint8_t>(d[9]);
+            if (mei != 0x0E || readCode != 0x01) {
+                response.append(static_cast<char>(function | 0x80));
+                response.append(static_cast<char>(0x01));
+            } else {
+                struct Object {
+                    std::uint8_t id;
+                    QByteArray value;
+                };
+                const QByteArray revision = QByteArray::fromHex("0100"); // 1.0
+                const Object objects[] = {
+                    {0x00, QByteArrayLiteral("AegisSim")},
+                    {0x01, QByteArrayLiteral("AegisSim-MB")},
+                    {0x02, revision},
+                    {0x04, QByteArrayLiteral("AegisSim Modbus")},
+                    {0x05, QByteArrayLiteral("AegisSim MB-TCP")},
+                };
+                response.append(static_cast<char>(0x2B));
+                response.append(static_cast<char>(0x0E));
+                response.append(static_cast<char>(0x01));
+                response.append(static_cast<char>(0x01)); // conformity：basic
+                response.append(static_cast<char>(0x00)); // more follows
+                response.append(static_cast<char>(0x00)); // next object id
+                response.append(static_cast<char>(sizeof(objects) / sizeof(objects[0])));
+                for (const Object& object : objects) {
+                    response.append(static_cast<char>(object.id));
+                    response.append(static_cast<char>(object.value.size()));
+                    response.append(object.value);
+                }
+            }
         } else {
             // 不支持的功能码 -> 异常响应
             response.append(static_cast<char>(function | 0x80));
@@ -789,6 +825,8 @@ int main(int argc, char* argv[])
     quint16 scpiPort = 5025; // SCPI-RAW 标准端口
     quint16 mqttPort = 1883; // MQTT Broker 标准端口
     quint16 eipPort = 44818; // EtherNet/IP 标准端口
+    int fleetCount = 1000;   // 虚拟设备集群规模：127.0.0.1 端口段各占一台
+    quint16 fleetBasePort = 10000; // 集群起始端口（10000-10999）
     QString configPath;
 
     const QStringList args = app.arguments();
@@ -809,6 +847,10 @@ int main(int argc, char* argv[])
             mqttPort = static_cast<quint16>(nextValue().toUShort());
         else if (arg == QLatin1String("--eip-port"))
             eipPort = static_cast<quint16>(nextValue().toUShort());
+        else if (arg == QLatin1String("--fleet-count"))
+            fleetCount = nextValue().toInt();
+        else if (arg == QLatin1String("--fleet-base-port"))
+            fleetBasePort = static_cast<quint16>(nextValue().toUShort());
         else if (arg == QLatin1String("--config"))
             configPath = nextValue();
     }
@@ -831,6 +873,15 @@ int main(int argc, char* argv[])
 
     qInfo("DeviceSimulator 已启动: 0.0.0.0:%d, %d 通道 @ %d Hz", port,
           config.channelCount, config.sampleRateHz);
+
+    // 1000 台虚拟设备：仅回环地址，端口段 10000-10999，统一走自定义帧协议。
+    // 上位机扫描该端口段即可发现全部设备（序列号 SN0001..SN1000 唯一）。
+    aegis::sim::FleetServer fleet(config);
+    if (fleetCount > 0) {
+        const int started = fleet.listen(QHostAddress::LocalHost, fleetBasePort, fleetCount);
+        qInfo("Fleet 虚拟设备：%d/%d 台已监听（127.0.0.1:%d 起，自定义协议）",
+              started, fleetCount, static_cast<int>(fleetBasePort));
+    }
 
     return app.exec();
 }

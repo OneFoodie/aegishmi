@@ -134,6 +134,7 @@ private slots:
     void workOrderTraceability();
     void mesOutboxLifecycle();
     void qualityClosureAndFixture();
+    void abortedExcludedAndFaiDedup();
     void spcDataAndShiftTrace();
     void andonLifecycle();
     void handoverRecords();
@@ -669,6 +670,80 @@ void TstRepository::qualityClosureAndFixture()
     fixture = repository.fixtureStatus(QStringLiteral("FX-1"));
     QCOMPARE(fixture.runCount, 0);
     QCOMPARE(fixture.calibratedUntil, qint64(9000));
+}
+
+// 业务口径：中止运行不计入 FPY/待返修，首件按 SN 一码一件去重。
+void TstRepository::abortedExcludedAndFaiDedup()
+{
+    QTemporaryDir dir;
+    storage::TestRepository repository;
+    QString error;
+    QVERIFY2(repository.open(dir.filePath(QStringLiteral("test.db")), &error),
+             qPrintable(error));
+
+    // ---- 首件：同一 SN 复测不重复计数 ----
+    QVERIFY2(repository.createWorkOrder(QStringLiteral("WO-FAI2"), QStringLiteral("PM-5V"),
+                                        5, true, 2, &error),
+             qPrintable(error));
+
+    storage::RunMeta meta = makeMeta(QStringLiteral("SN-A"));
+    meta.workOrder = QStringLiteral("WO-FAI2");
+    QVERIFY(repository.saveRun(makeFlow(), makePassResult(), meta, &error));
+    QVERIFY(repository.updateFaiAfterRun(QStringLiteral("WO-FAI2"), QStringLiteral("SN-A"),
+                                         QStringLiteral("PASS"), &error));
+    QCOMPARE(repository.findWorkOrder(QStringLiteral("WO-FAI2")).faiTested, 1);
+
+    // 同一 SN 再测一次 PASS：首件计数保持不变。
+    QVERIFY(repository.saveRun(makeFlow(), makePassResult(), meta, &error));
+    QVERIFY(repository.updateFaiAfterRun(QStringLiteral("WO-FAI2"), QStringLiteral("SN-A"),
+                                         QStringLiteral("PASS"), &error));
+    QCOMPARE(repository.findWorkOrder(QStringLiteral("WO-FAI2")).faiTested, 1);
+
+    // 中止的运行不占用首件样本。
+    storage::RunMeta abortedMeta = makeMeta(QStringLiteral("SN-B"));
+    abortedMeta.workOrder = QStringLiteral("WO-FAI2");
+    test::RunResult abortedResult = makePassResult();
+    abortedResult.verdict = test::RunVerdict::Aborted;
+    QVERIFY(repository.saveRun(makeFlow(), abortedResult, abortedMeta, &error));
+    QVERIFY(repository.updateFaiAfterRun(QStringLiteral("WO-FAI2"), QStringLiteral("SN-B"),
+                                         QStringLiteral("ABORTED"), &error));
+    QCOMPARE(repository.findWorkOrder(QStringLiteral("WO-FAI2")).faiTested, 1);
+    QCOMPARE(repository.findWorkOrder(QStringLiteral("WO-FAI2")).faiStatus,
+             QStringLiteral("PENDING"));
+
+    // 新 SN 首测 PASS：达到样本数进入待确认。
+    storage::RunMeta metaC = makeMeta(QStringLiteral("SN-C"));
+    metaC.workOrder = QStringLiteral("WO-FAI2");
+    QVERIFY(repository.saveRun(makeFlow(), makePassResult(), metaC, &error));
+    QVERIFY(repository.updateFaiAfterRun(QStringLiteral("WO-FAI2"), QStringLiteral("SN-C"),
+                                         QStringLiteral("PASS"), &error));
+    QCOMPARE(repository.findWorkOrder(QStringLiteral("WO-FAI2")).faiTested, 2);
+    QCOMPARE(repository.findWorkOrder(QStringLiteral("WO-FAI2")).faiStatus,
+             QStringLiteral("WAITING"));
+
+    // ---- FPY / 待返修：排除 ABORTED ----
+    QVERIFY2(repository.createWorkOrder(QStringLiteral("WO-AB"), QStringLiteral("PM-5V"),
+                                        5, false, 0, &error),
+             qPrintable(error));
+
+    storage::RunMeta passMeta = makeMeta(QStringLiteral("SN-1"));
+    passMeta.workOrder = QStringLiteral("WO-AB");
+    QVERIFY(repository.saveRun(makeFlow(), makePassResult(), passMeta, &error));
+
+    storage::RunMeta failMeta = makeMeta(QStringLiteral("SN-2"));
+    failMeta.workOrder = QStringLiteral("WO-AB");
+    QVERIFY(repository.saveRun(makeFlow(), makeResult(), failMeta, &error));
+
+    storage::RunMeta abortMeta = makeMeta(QStringLiteral("SN-3"));
+    abortMeta.workOrder = QStringLiteral("WO-AB");
+    QVERIFY(repository.saveRun(makeFlow(), abortedResult, abortMeta, &error));
+
+    const storage::WorkOrderStats stats = repository.statsOfOrder(QStringLiteral("WO-AB"));
+    QCOMPARE(stats.units, 2);              // SN-3 中止不计产量
+    QCOMPARE(stats.firstPassUnits, 1);
+    QVERIFY(qAbs(stats.fpy - 0.5) < 1e-9);
+    QCOMPARE(stats.pendingRepairUnits, 1); // 仅 SN-2
+    QCOMPARE(stats.abortedRuns, 1);
 }
 
 // SPC 数据源：测试项聚合 + 实测值序列 + 班次追溯。

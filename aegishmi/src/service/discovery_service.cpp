@@ -148,10 +148,11 @@ void probeModbusTcp(const DiscoveryTarget& target, int timeoutMs, DiscoveryResul
     if (!socket.waitForConnected(std::min(timeoutMs, 500)))
         return;
 
-    QByteArray request(12, '\0');
+    // MBAP(7) + PDU(4)：事务号、协议号、长度、单元号 + FC43/MEI/ReadDevId/ObjectId
+    QByteArray request(11, '\0');
     request[1] = 0x01; // transaction id
     // protocol id = 0
-    request[5] = 0x04; // length = unit(1) + PDU(3)
+    request[5] = 0x05; // length = unit(1) + PDU(4)
     request[6] = static_cast<char>(0xFF); // unit id
     request[7] = static_cast<char>(0x2B); // FC43
     request[8] = static_cast<char>(0x0E); // MEI type
@@ -225,6 +226,9 @@ void probeModbusTcp(const DiscoveryTarget& target, int timeoutMs, DiscoveryResul
 
     out->model = !modelName.isEmpty() ? modelName
                  : (!productName.isEmpty() ? productName : productCode);
+    // 基础级设备识别没有序列号对象，用产品代码兜底，保证端口段内多台设备 id 唯一。
+    if (out->serial.isEmpty() && !productCode.isEmpty())
+        out->serial = productCode;
     out->port = port;
     out->reachable = true;
     out->confidence = 0.9;
@@ -402,7 +406,15 @@ void probeCustom(const DiscoveryTarget& target, int timeoutMs, DiscoveryResult* 
                            static_cast<int>(frame.payload.size())).trimmed();
                        if (text.isEmpty())
                            return;
-                       out->version = text;
+                       // 身份串格式与 SCPI *IDN? 一致：厂商,型号,序列号,版本。
+                       // 模拟器 1000 台虚拟设备靠序列号区分，makeSpec 据此生成唯一 id。
+                       const QList<QString> parts = text.split(QLatin1Char(','));
+                       out->vendor = parts.value(0).trimmed();
+                       if (parts.size() > 1)
+                           out->model = parts.value(1).trimmed();
+                       if (parts.size() > 2)
+                           out->serial = parts.value(2).trimmed();
+                       out->version = parts.size() > 3 ? parts.value(3).trimmed() : text;
                        out->reachable = true;
                        out->confidence = 0.85;
                        found = true;
@@ -422,6 +434,46 @@ void probeSerial(const DiscoveryTarget& target, DiscoveryResult* out)
         out->reachable = true;
         out->confidence = 0.3;
         return;
+    }
+}
+
+// 按协议选择默认探测超时。
+int defaultTimeoutFor(const QString& protocol)
+{
+    const QString proto = protocol.toLower();
+    if (proto == QLatin1String("ethernetip") || proto == QLatin1String("eip"))
+        return kEipTimeoutMs;
+    if (proto == QLatin1String("modbustcp") || proto == QLatin1String("modbus"))
+        return kModbusTimeoutMs;
+    if (proto == QLatin1String("scpi"))
+        return kScpiTimeoutMs;
+    if (proto == QLatin1String("mqtt"))
+        return kMqttTimeoutMs;
+    if (proto == QLatin1String("opcua"))
+        return kOpcUaTimeoutMs;
+    return kCustomTimeoutMs;
+}
+
+// 协议分派：各扫描任务的只读探测统一入口。
+void probeTarget(const DiscoveryTarget& target, int timeoutMs, DiscoveryResult* result)
+{
+    if (result == nullptr)
+        return;
+
+    const QString proto = target.protocol.toLower();
+    const int timeout = timeoutMs > 0 ? timeoutMs : defaultTimeoutFor(proto);
+    if (proto == QLatin1String("ethernetip") || proto == QLatin1String("eip")) {
+        probeEip(target, timeout, result);
+    } else if (proto == QLatin1String("modbustcp") || proto == QLatin1String("modbus")) {
+        probeModbusTcp(target, timeout, result);
+    } else if (proto == QLatin1String("scpi")) {
+        probeScpi(target, timeout, result);
+    } else if (proto == QLatin1String("mqtt")) {
+        probeMqtt(target, timeout, result);
+    } else if (proto == QLatin1String("opcua")) {
+        probeOpcUa(target, timeout, result);
+    } else if (proto == QLatin1String("custom")) {
+        probeCustom(target, timeout, result);
     }
 }
 
@@ -614,20 +666,7 @@ void DiscoveryService::probe(const DiscoveryTarget& target, int generation)
     result.port = target.port;
     result.unitId = target.unitId;
 
-    const QString proto = target.protocol.toLower();
-    if (proto == QLatin1String("ethernetip") || proto == QLatin1String("eip")) {
-        probeEip(target, timeoutMs_ > 0 ? timeoutMs_ : kEipTimeoutMs, &result);
-    } else if (proto == QLatin1String("modbustcp") || proto == QLatin1String("modbus")) {
-        probeModbusTcp(target, timeoutMs_ > 0 ? timeoutMs_ : kModbusTimeoutMs, &result);
-    } else if (proto == QLatin1String("scpi")) {
-        probeScpi(target, timeoutMs_ > 0 ? timeoutMs_ : kScpiTimeoutMs, &result);
-    } else if (proto == QLatin1String("mqtt")) {
-        probeMqtt(target, timeoutMs_ > 0 ? timeoutMs_ : kMqttTimeoutMs, &result);
-    } else if (proto == QLatin1String("opcua")) {
-        probeOpcUa(target, timeoutMs_ > 0 ? timeoutMs_ : kOpcUaTimeoutMs, &result);
-    } else if (proto == QLatin1String("custom")) {
-        probeCustom(target, timeoutMs_ > 0 ? timeoutMs_ : kCustomTimeoutMs, &result);
-    }
+    probeTarget(target, timeoutMs_, &result);
 
     if (result.reachable && generation == generation_.load(std::memory_order_relaxed))
         publishResult(result, generation);
@@ -694,6 +733,9 @@ DeviceSpec DiscoveryService::makeSpec(const DiscoveryResult& result, const QStri
     spec.unitId = result.unitId;
     spec.autoConnect = true;
     spec.name = result.model.isEmpty() ? result.host : result.model;
+    // 同型号的大批虚拟设备（如 1000 台 DMM）靠序列号区分显示名。
+    if (!result.serial.isEmpty())
+        spec.name += QLatin1Char(' ') + result.serial;
 
     if (result.protocol.compare(QLatin1String("opcUa"), Qt::CaseInsensitive) == 0
         && !result.endpoint.isEmpty()) {

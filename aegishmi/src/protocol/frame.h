@@ -32,8 +32,9 @@ constexpr std::uint8_t kHeader1 = 0x55;
 constexpr std::size_t kFrameOverhead = 9;
 
 // 单个负载的最大长度。用于防御异常/恶意数据：长度字段若超过该值，说明帧头是误判。
-// 中度规模（32~64 通道 × 100 点 ≈ 12.8 KB/帧）需要更大的上限。
-constexpr std::size_t kMaxPayload = 65536;
+// 上限必须小于长度字段的表示范围（uint16 最大 65535），否则该检查永远不成立。
+// 32 KB 可覆盖 64 通道 × 256 点（int16）的规模，同时限制误判帧头的阻塞时长。
+constexpr std::size_t kMaxPayload = 32768;
 
 // 默认通道数（设备配置未指定时使用）。实际通道数由 core::DeviceConfig 决定。
 constexpr std::size_t kDefaultChannelCount = 6;
@@ -51,6 +52,8 @@ enum class FrameType : std::uint8_t {
     Ping = 0x10,    // 心跳帧：上位机定时发送，检查设备是否在线
     SetRate = 0x11, // 设置采样率帧（示例命令，当前模拟器未实现具体逻辑）
     Command = 0x20, // 命令帧：负载是"命令字 + 通道 + 参数"
+    SetpointStream = 0x21, // 流式设定值帧：实时闭环周期性下发（不逐帧 ACK）
+    FeedbackStream = 0x22, // 流式反馈帧：设备对每个设定值的即时位置/速度反馈
     Ack = 0x81,     // 应答帧：设备对命令的回复
 };
 
@@ -115,5 +118,54 @@ std::vector<std::uint8_t> encodeCommandPayload(const CommandPayload& payload);
 std::vector<std::uint8_t> encodeAckPayload(const AckPayload& payload);
 bool decodeCommandPayload(const std::vector<std::uint8_t>& payload, CommandPayload& out);
 bool decodeAckPayload(const std::vector<std::uint8_t>& payload, AckPayload& out);
+
+// =============================================================================
+// 流式设定值 / 反馈（实时闭环控制）
+//
+// SetpointStream 负载（19 字节，小端）：
+//   streamSeq(u32) | tUs(u32) | axis(u8) | mode(u8) | value(i32) | ff(i32) | flags(u8)
+//   - streamSeq：控制循环的单调序号，用于统计丢帧/延迟
+//   - tUs：发送端单调时钟（微秒），反馈帧原样回传，可测往返延迟
+//   - mode：0=Torque（value 为力矩/加速度指令）、1=Velocity（value 为速度指令）、
+//           2=Position（value 为位置目标，设备本地闭环，预留）、3=Stop（value 忽略）
+//   - ff：前馈量（位置模式下的速度前馈等）
+//
+// FeedbackStream 负载（19 字节，小端）：
+//   streamSeq(u32) | tUs(u32) | pos(i32) | vel(i32) | current(i16) | status(u8)
+//   - streamSeq/tUs：回显对应设定值帧的字段，便于成对统计
+//   - status：bit0=使能、bit1=故障、bit2=到位
+// =============================================================================
+
+// 设定值帧的控制模式。
+enum class StreamMode : std::uint8_t {
+    Torque = 0,   // 力矩（加速度）指令：控制环在上位机，设备按物理模型积分
+    Velocity = 1, // 速度指令：设备一阶跟随
+    Position = 2, // 位置目标：设备本地闭环（预留）
+    Stop = 3,     // 停止输出
+};
+
+struct SetpointPayload {
+    std::uint32_t streamSeq = 0;
+    std::uint32_t tUs = 0;
+    std::uint8_t axis = 0;
+    StreamMode mode = StreamMode::Stop;
+    std::int32_t value = 0; // 含义由 mode 决定（力矩/速度/位置）
+    std::int32_t ff = 0;    // 前馈量
+    std::uint8_t flags = 0;
+};
+
+struct FeedbackPayload {
+    std::uint32_t streamSeq = 0;
+    std::uint32_t tUs = 0; // 回显设定值帧的 tUs，可算往返延迟
+    std::int32_t pos = 0;
+    std::int32_t vel = 0;
+    std::int16_t current = 0;
+    std::uint8_t status = 0; // bit0 使能 / bit1 故障 / bit2 到位
+};
+
+std::vector<std::uint8_t> encodeSetpointPayload(const SetpointPayload& payload);
+std::vector<std::uint8_t> encodeFeedbackPayload(const FeedbackPayload& payload);
+bool decodeSetpointPayload(const std::vector<std::uint8_t>& payload, SetpointPayload& out);
+bool decodeFeedbackPayload(const std::vector<std::uint8_t>& payload, FeedbackPayload& out);
 
 } // namespace aegis::protocol

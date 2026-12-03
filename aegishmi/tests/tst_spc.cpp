@@ -37,19 +37,20 @@ void TstSpc::emptyAndSingleSample()
 
 void TstSpc::cpCpkAndControlLimits()
 {
-    // 均值 10，样本标准差 0.1581；USL 10.5 / LSL 9.5。
+    // 均值 10，移动极差 0.1；σ = MRbar / d2 = 0.1 / 1.128 = 0.08865。
+    // USL 10.5 / LSL 9.5。
     const QVector<double> values{9.8, 9.9, 10.0, 10.1, 10.2};
     const quality::SpcResult result =
         quality::compute(values, true, 10.5, true, 9.5);
 
     QCOMPARE(result.n, 5);
     QVERIFY(qAbs(result.mean - 10.0) < 1e-9);
-    QVERIFY(qAbs(result.sigma - 0.1581139) < 1e-6);
+    QVERIFY(qAbs(result.sigma - 0.0886525) < 1e-6);
 
     QVERIFY(result.hasCp);
     QVERIFY(result.hasCpk);
-    QVERIFY(qAbs(result.cp - 1.05409) < 1e-4);
-    QVERIFY(qAbs(result.cpk - 1.05409) < 1e-4);
+    QVERIFY(qAbs(result.cp - 1.8801) < 1e-4);
+    QVERIFY(qAbs(result.cpk - 1.8801) < 1e-4);
 
     // 移动极差均为 0.1，控制限 = mean ± 2.66 × 0.1。
     QVERIFY(qAbs(result.mrBar - 0.1) < 1e-9);

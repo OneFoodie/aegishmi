@@ -71,6 +71,9 @@ public:
 
     quint16 port() const { return server_.serverPort(); }
 
+    // 控制命令应答状态：0=成功，非 0=设备拒绝（NAK）。
+    void setAckStatus(quint8 status) { ackStatus_ = status; }
+
     // 主动断开全部客户端（服务端仍在监听），用于验证自动重连。
     void dropClients()
     {
@@ -95,7 +98,7 @@ private slots:
                 const QByteArray data = socket->readAll();
                 codec->feed(reinterpret_cast<const std::uint8_t*>(data.constData()),
                             static_cast<std::size_t>(data.size()),
-                            [socket](const protocol::Frame& frame) {
+                            [this, socket](const protocol::Frame& frame) {
                                 if (frame.type != protocol::FrameType::Command)
                                     return;
 
@@ -114,7 +117,7 @@ private slots:
                                 } else {
                                     protocol::AckPayload ack;
                                     ack.command = command;
-                                    ack.status = 0;
+                                    ack.status = ackStatus_;
                                     reply.type = protocol::FrameType::Ack;
                                     reply.seq = frame.seq;
                                     reply.payload = protocol::encodeAckPayload(ack);
@@ -174,6 +177,7 @@ private:
     int channelCount_ = protocol::kDefaultChannelCount;
     std::uint16_t seq_ = 0;
     std::uint32_t timestampMs_ = 0;
+    quint8 ackStatus_ = 0;
 };
 
 // =============================================================================
@@ -346,6 +350,9 @@ private slots:
     void deviceConfigParsesCalibrationAndCheck();
     void autoReconnectsAfterDrop();
     void heartbeatDetectsSilentLink();
+    void commandTimeoutWhenPeerSilent();
+    void commandNakReturnsRejectedStatus();
+    void engineStopMarksRunAborted();
 };
 
 // 命令发送：工作线程阻塞等待，主线程处理网络事件并唤醒。
@@ -995,9 +1002,14 @@ void TstDeviceService::alarmMonitorRaisesAndClears()
         service::DeviceSummary summary;
         summary.epochSec = 1;
         summary.channels.resize(2);
+        // 默认按"无毛刺"构造：min = max = avg。
         summary.channels[0].avgValue = ch0;
+        summary.channels[0].minValue = ch0;
+        summary.channels[0].maxValue = ch0;
         summary.channels[0].sampleCount = 100;
         summary.channels[1].avgValue = ch1;
+        summary.channels[1].minValue = ch1;
+        summary.channels[1].maxValue = ch1;
         summary.channels[1].sampleCount = 100;
         return summary;
     };
@@ -1024,13 +1036,34 @@ void TstDeviceService::alarmMonitorRaisesAndClears()
     QCOMPARE(monitor.openCount(), 0);
     QCOMPARE(repository.activeAlarmCount(), 0);
 
+    // 均值未越限但窗口内出现尖峰：按瞬时值（max）仍应触发高报警。
+    service::DeviceSummary spike;
+    spike.epochSec = 2;
+    spike.channels.resize(2);
+    spike.channels[0].avgValue = 5000.0;
+    spike.channels[0].minValue = 4900.0;
+    spike.channels[0].maxValue = 6500.0; // 单点毛刺
+    spike.channels[0].sampleCount = 100;
+    spike.channels[1].avgValue = 500.0;
+    spike.channels[1].minValue = 500.0;
+    spike.channels[1].maxValue = 500.0;
+    spike.channels[1].sampleCount = 100;
+    monitor.onSummary(QStringLiteral("dev1"), spike);
+    QCOMPARE(raised, 2);
+    QCOMPARE(monitor.openCount(), 1);
+
+    // 整个窗口回落到回差以内才恢复（去抖）。
+    monitor.onSummary(QStringLiteral("dev1"), summaryWith(5000.0, 500.0));
+    QCOMPARE(cleared, 2);
+    QCOMPARE(monitor.openCount(), 0);
+
     // 低于下限：进入低报警。
     monitor.onSummary(QStringLiteral("dev1"), summaryWith(5000.0, 50.0));
-    QCOMPARE(raised, 2);
+    QCOMPARE(raised, 3);
     QCOMPARE(repository.activeAlarmCount(), 1);
 
     const auto alarms = repository.recentAlarms(10, false);
-    QCOMPARE(alarms.size(), 2);
+    QCOMPARE(alarms.size(), 3);
     QVERIFY(alarms.first().level == QLatin1String("LOW"));
 }
 
@@ -1068,6 +1101,8 @@ void TstDeviceService::alarmShelveSuppressesNewAlarms()
         summary.epochSec = 1;
         summary.channels.resize(1);
         summary.channels[0].avgValue = ch0;
+        summary.channels[0].minValue = ch0;
+        summary.channels[0].maxValue = ch0;
         summary.channels[0].sampleCount = 100;
         return summary;
     };
@@ -1188,6 +1223,111 @@ void TstDeviceService::heartbeatDetectsSilentLink()
     // 没有任何入站数据 → 判定心跳超时并断开（随后自动重连不影响本断言）。
     QVERIFY(waitUntil([&] { return !device->isConnected(); }, 5000));
     QVERIFY(logs.filter(QStringLiteral("心跳超时")).size() >= 1);
+}
+
+// 异常场景：对端保持连接但不应答命令，sendCommand 必须按超时返回失败而不是永久阻塞。
+void TstDeviceService::commandTimeoutWhenPeerSilent()
+{
+    FakeSilentServer server;
+    auto device = std::make_unique<service::DeviceService>(
+        nullptr, core::DeviceConfig::make(6));
+
+    device->connectTcp(QStringLiteral("127.0.0.1"), server.port());
+    QVERIFY(waitUntil([&] { return device->isConnected(); }));
+
+    quint8 status = 0;
+    QElapsedTimer timer;
+    timer.start();
+    const bool ok = device->sendCommand(test::DeviceCommand::SetVout, 0, 5000, 300, status);
+    const qint64 elapsed = timer.elapsed();
+
+    QVERIFY(!ok);                    // 超时视为失败
+    QVERIFY(elapsed >= 250);         // 确实等待到了超时时间
+    QVERIFY(elapsed < 3000);         // 没有把线程卡死
+}
+
+// 异常场景：设备回 NAK（status != 0），传输成功但必须把状态原样交给上层判定。
+void TstDeviceService::commandNakReturnsRejectedStatus()
+{
+    FakeDeviceServer server;
+    server.setAckStatus(1); // 设备拒绝执行
+
+    auto device = std::make_unique<service::DeviceService>(
+        nullptr, core::DeviceConfig::make(6));
+    device->connectTcp(QStringLiteral("127.0.0.1"), server.port());
+    QVERIFY(waitUntil([&] { return device->isConnected(); }));
+
+    quint8 status = 0xFF;
+    bool ok = false;
+    // 与真实引擎一致：在工作线程阻塞等待，主线程保持事件循环投递应答。
+    std::atomic<bool> done{false};
+    std::thread worker([&] {
+        ok = device->sendCommand(test::DeviceCommand::SetVout, 0, 5000, 1000, status);
+        done.store(true);
+    });
+    QVERIFY(waitUntil([&] { return done.load(); }));
+    worker.join();
+
+    QVERIFY(ok);              // 收到应答（链路正常）
+    QCOMPARE(status, quint8(1)); // 上层据此判定失败
+}
+
+// 异常场景：运行中用户中止，结果必须是 ABORTED，未执行步骤标记为中止。
+void TstDeviceService::engineStopMarksRunAborted()
+{
+    FakeDeviceServer server;
+    auto device = std::make_unique<service::DeviceService>(
+        nullptr, core::DeviceConfig::make(6));
+    device->connectTcp(QStringLiteral("127.0.0.1"), server.port());
+    QVERIFY(waitUntil([&] { return device->isConnected(); }));
+
+    test::TestFlow flow;
+    flow.schemaVersion = 1;
+    flow.id = QStringLiteral("abort");
+    flow.name = QStringLiteral("abort");
+    flow.defaultTimeoutMs = 500;
+
+    test::TestStep delay;
+    delay.id = QStringLiteral("wait");
+    delay.name = QStringLiteral("wait");
+    delay.action = test::StepAction::Delay;
+    delay.delayMs = 800;
+
+    test::TestStep measure;
+    measure.id = QStringLiteral("measure");
+    measure.name = QStringLiteral("measure");
+    measure.action = test::StepAction::Measure;
+    measure.channel = 0;
+    measure.windowMs = 100;
+    measure.expect.present = true;
+    measure.expect.metric = test::Metric::Avg;
+    measure.expect.hasMin = true;
+    measure.expect.min = 4750;
+    measure.expect.hasMax = true;
+    measure.expect.max = 5250;
+
+    flow.steps = {delay, measure};
+
+    test::RealClock clock;
+    test::TestEngine engine(device.get(), &clock);
+
+    std::atomic<bool> done{false};
+    test::RunResult result;
+    std::thread worker([&] {
+        result = engine.run(flow);
+        done.store(true);
+    });
+
+    QTest::qWait(150);
+    engine.requestStop();
+    QVERIFY(waitUntil([&] { return done.load(); }, 5000));
+    worker.join();
+
+    QCOMPARE(static_cast<int>(result.verdict),
+             static_cast<int>(test::RunVerdict::Aborted));
+    QCOMPARE(result.steps.size(), 2);
+    QCOMPARE(static_cast<int>(result.steps.at(1).status),
+             static_cast<int>(test::StepStatus::Aborted));
 }
 
 QTEST_GUILESS_MAIN(TstDeviceService)

@@ -8,6 +8,7 @@
 #include "service/ingest_worker.h"  // 收包/解包 worker 与采样结果槽
 #include "test/test_device.h"       // ITestDevice：测试引擎依赖的设备抽象
 
+#include <QHash>       // 待决应答表：按序号索引
 #include <QJsonObject> // 协议专属参数（MQTT topic 等）
 #include <QObject>  // Qt 对象基类（信号槽）
 #include <QString>  // 日志/状态文本
@@ -32,6 +33,10 @@ class OpcUaClient;     // OPC UA 客户端
 class ScpiClient;      // SCPI 仪器客户端（TCP）
 class MqttClient;      // MQTT 3.1.1 客户端（TCP）
 class EipClient;       // EtherNet/IP CIP 显式报文客户端
+}
+
+namespace aegis::control {
+class MotionController; // 实时闭环运动控制门面（懒创建，仅自定义帧协议）
 }
 
 namespace aegis::service {
@@ -150,6 +155,13 @@ public:
     // 实际采样率：自定义协议取设备配置，Modbus TCP 50Hz、RTU 20Hz、OPC UA 10Hz（订阅发布）。
     int sampleRateHz(const QString& linkId = QString()) const override;
 
+    // 实时闭环运动控制（motion 步骤）：仅自定义帧协议链路支持。
+    // 同步执行直到到位/故障/超时；闭环由独立 1kHz 控制线程完成。
+    test::MotionOutcome runMotion(const test::MotionSpec& spec,
+                                  const QString& linkId) override;
+    // 立即停止进行中的运动（无运动时无副作用）。
+    void abortMotion(const QString& linkId) override;
+
     // 链路健康（界面面板使用）：最近一次入站距今毫秒，从未收到返回 -1。
     qint64 lastInboundAgeMs() const;
     // 当前重连尝试次数（0 表示未在重连）。
@@ -184,6 +196,14 @@ private slots:
     void onIngestCaptureFinished(quint64 captureId, int channel, bool ok, const QString& error);
 
 private:
+    // ---- 命令应答（按序号精确匹配）----
+    // 发送前登记等待槽，收到应答后投递结果，超时则清理，避免残留。
+    void registerAck(quint16 seq);
+    // 等待指定序号的应答；超时返回 false，并回收等待槽。
+    bool waitForAck(quint16 seq, int timeoutMs, quint8* status, QString* text);
+    // 把应答投递给等待该序号的线程；无等待者则丢弃。
+    void deliverAck(quint16 seq, quint8 status, const QString& text);
+
     // 让收包 worker 输出不完整的一秒摘要（断线/析构时调用）。
     void flushIngestSummary();
     // 共享线程析构：在通信线程内摘除所有对象并停用波形缓冲，避免悬空回调。
@@ -217,6 +237,8 @@ private:
     infra::MqttClient* mqtt_ = nullptr;                 // MQTT 客户端（归属 thread_）
     infra::EipClient* eip_ = nullptr;                   // EtherNet/IP 客户端（归属 thread_）
     std::atomic<ConnectionMode> mode_{ConnectionMode::CustomProtocol};
+    // 实时运动控制（motion 步骤首个调用时才创建，避免每台设备都开 1kHz 线程）。
+    control::MotionController* motion_ = nullptr;
     // 分块缓冲：单块最多 512 点，256 个槽位（约 2.5 秒 @10kHz）。
     // 32 通道时约 8 MB，6 通道时约 1.5 MB。按需分配（见 ring()）。
     std::unique_ptr<core::ChunkRingBuffer> ring_;
@@ -237,12 +259,17 @@ private:
 
     // ---- 命令应答等待 ----
     std::atomic<std::uint16_t> nextSeq_{1}; // 命令帧序号
-    std::mutex ackMutex_;                   // 保护下面三个字段
+    std::mutex ackMutex_;                   // 保护待决应答表
     std::condition_variable ackCv_;         // 收到应答时唤醒等待线程
-    std::uint16_t ackSeq_ = 0;              // 当前正在等待的序号
-    bool ackReceived_ = false;              // 是否已收到该序号应答
-    quint8 ackStatus_ = 0xFF;               // 应答状态码
-    QString ackText_;                       // 文本应答（Info 帧 / SCPI 查询结果）
+    // 单个等待槽：序号 -> 该次请求的结果。
+    struct AckSlot {
+        bool received = false;
+        quint8 status = 0xFF;
+        QString text;
+    };
+    // 待决应答表。同一链路可能同时有测试命令、版本查询在途，
+    // 按序号精确定位，避免后发起者覆盖先发起者的应答。
+    QHash<quint16, AckSlot> pendingAcks_;
 
     // ---- 自动重连与报文诊断 ----
     bool autoReconnect_ = true;

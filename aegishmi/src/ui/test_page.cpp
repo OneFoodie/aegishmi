@@ -94,6 +94,24 @@ public:
         return device == nullptr ? protocol::kSampleRateHz : device->sampleRateHz(linkId);
     }
 
+    test::MotionOutcome runMotion(const test::MotionSpec& spec,
+                                  const QString& linkId) override
+    {
+        test::ITestDevice* device = device_.load();
+        if (device == nullptr) {
+            test::MotionOutcome outcome;
+            outcome.error = QStringLiteral("未选择设备");
+            return outcome;
+        }
+        return device->runMotion(spec, linkId);
+    }
+
+    void abortMotion(const QString& linkId) override
+    {
+        if (test::ITestDevice* device = device_.load())
+            device->abortMotion(linkId);
+    }
+
 private:
     std::atomic<test::ITestDevice*> device_{nullptr};
 };
@@ -1018,6 +1036,13 @@ void TestPage::startTest()
             summary_->setText(QStringLiteral("工单不存在，请重新选择"));
             return;
         }
+        // 已关闭/非 ACTIVE 的工单禁止继续测试，避免记录落到历史工单。
+        if (order.status.compare(QLatin1String("ACTIVE"), Qt::CaseInsensitive) != 0) {
+            summary_->setStyleSheet(QStringLiteral("color:#c0392b"));
+            summary_->setText(QStringLiteral("工单 %1 当前状态为 %2，已关闭不可继续测试")
+                                  .arg(order.orderNo, order.status));
+            return;
+        }
         // 配方防错：方案产品必须与工单产品一致，避免换线后跑错程序。
         if (!order.product.isEmpty() && !flow_.product.isEmpty()
             && order.product.compare(flow_.product, Qt::CaseInsensitive) != 0) {
@@ -1305,7 +1330,7 @@ void TestPage::onRunFinished(const test::RunResult& result)
         }
 
         if (!workOrderNo_.isEmpty()) {
-            repository_->updateFaiAfterRun(workOrderNo_, verdict);
+            repository_->updateFaiAfterRun(workOrderNo_, currentSn_, verdict);
             const storage::WorkOrder order =
                 repository_->findWorkOrder(workOrderNo_);
             if (order.faiRequired) {

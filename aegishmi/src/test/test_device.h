@@ -20,6 +20,32 @@ namespace aegis::test {
 //   - 以后换通信方式（TCP/串口/Modbus）不影响引擎
 // =============================================================================
 
+// =============================================================================
+// motion 步骤的数据结构
+//
+// 与 control::MotionRequest / MotionSnapshot 对应，但定义在测试抽象层：
+// 引擎只依赖这两个纯数据结构，不依赖具体的实时控制实现。
+// =============================================================================
+struct MotionSpec {
+    int axis = 0;              // 轴号（0~255）
+    int target = 0;            // 目标位置
+    int maxVelocity = 20000;   // 速度上限
+    int maxAccel = 100000;     // 加速度上限
+    int maxJerk = 1000000;     // 加加速度上限（S 曲线）
+    int tolerance = 20;        // 到位容差
+    int settleMs = 200;        // 进入容差后需持续的时间
+    int timeoutMs = 5000;      // 整体超时
+    bool torqueMode = true;    // true = 力矩（加速度）闭环；false = 速度指令
+};
+
+struct MotionOutcome {
+    bool ok = false;                // true = 在超时内到位（Settled）
+    double finalError = 0.0;        // 到位后的最终误差
+    double maxFollowingError = 0.0; // 全程最大跟随误差
+    double rttMaxUs = 0.0;          // 反馈往返延迟峰值
+    QString error;                  // 失败原因（ok = false 时非空）
+};
+
 class ITestDevice {
 public:
     virtual ~ITestDevice() = default;
@@ -80,6 +106,24 @@ public:
         if (value != nullptr)
             *value = sum / static_cast<double>(samples.size());
         return true;
+    }
+
+    // ---- 实时闭环运动控制（motion 步骤）----
+    // 同步执行一次运动直到到位/故障/超时（引擎线程阻塞，控制由独立线程完成）。
+    // 默认实现返回"不支持"，仅自定义帧协议链路覆写。
+    virtual MotionOutcome runMotion(const MotionSpec& spec, const QString& linkId)
+    {
+        Q_UNUSED(spec)
+        Q_UNUSED(linkId)
+        MotionOutcome outcome;
+        outcome.error = QStringLiteral("当前链路不支持运动控制");
+        return outcome;
+    }
+
+    // 立即停止进行中的运动（引擎收到停止请求时调用；无运动时无副作用）。
+    virtual void abortMotion(const QString& linkId = QString())
+    {
+        Q_UNUSED(linkId)
     }
 };
 

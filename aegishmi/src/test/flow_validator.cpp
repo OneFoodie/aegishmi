@@ -68,7 +68,7 @@ QVector<FlowIssue> FlowValidator::validateInternal(const TestFlow& flow,
 
     // ---- 逐步校验 ----
     QSet<QString> seenIds;
-    bool hasCheck = false; // measure / readVersion / script：至少有一种判定手段
+    bool hasCheck = false; // measure / readVersion / script / plugin / subFlow / motion
 
     for (int i = 0; i < flow.steps.size(); ++i) {
         const TestStep& step = flow.steps.at(i);
@@ -300,10 +300,34 @@ QVector<FlowIssue> FlowValidator::validateInternal(const TestFlow& flow,
                     QStringLiteral("prompt 步骤不支持 expect"));
             break;
 
+        case StepAction::Motion:
+            hasCheck = true; // 到位 + 误差判定本身就是测试依据
+            if (step.axis < 0 || step.axis > 255)
+                add(base + QStringLiteral(".params.axis"),
+                    QStringLiteral("轴号必须在 0~255 之间"));
+            if (step.maxVelocity <= 0)
+                add(base + QStringLiteral(".params.maxVelocity"),
+                    QStringLiteral("maxVelocity 必须为正数"));
+            if (step.maxAccel <= 0)
+                add(base + QStringLiteral(".params.maxAccel"),
+                    QStringLiteral("maxAccel 必须为正数"));
+            if (step.tolerance < 0)
+                add(base + QStringLiteral(".params.tolerance"),
+                    QStringLiteral("tolerance 不能为负数"));
+            if (step.settleMs < 0 || step.settleMs > 60000)
+                add(base + QStringLiteral(".params.settleMs"),
+                    QStringLiteral("settleMs 必须在 0~60000 之间"));
+            if (step.expect.present
+                && (step.expect.metric != Metric::Unknown || step.expect.hasMin)) {
+                add(base + QStringLiteral(".expect"),
+                    QStringLiteral("motion 步骤的 expect 只支持 max（最终误差上限）"));
+            }
+            break;
+
         case StepAction::Unknown:
             add(base + QStringLiteral(".action"),
                 QStringLiteral("未知的动作类型（只支持 command/delay/measure/script/"
-                               "readVersion/plugin/subFlow/prompt）"));
+                               "readVersion/plugin/subFlow/prompt/motion）"));
             break;
         }
     }
@@ -322,10 +346,11 @@ QVector<FlowIssue> FlowValidator::validateInternal(const TestFlow& flow,
         }
     }
 
-    // ---- 全局要求：至少一个测量/版本/脚本/插件/子流程步骤，否则"测试"没有判定依据 ----
+    // ---- 全局要求：至少一个测量/版本/脚本/插件/子流程/运动步骤，否则"测试"没有判定依据 ----
     if (!hasCheck && !flow.steps.isEmpty())
         add(QStringLiteral("steps"),
-            QStringLiteral("至少需要 1 个 measure、readVersion、script、plugin 或 subFlow 步骤"));
+            QStringLiteral("至少需要 1 个 measure、readVersion、script、plugin、"
+                           "subFlow 或 motion 步骤"));
 
     return issues;
 }

@@ -29,6 +29,8 @@ public:
     bool listen(quint16 port);
     quint16 port() const;
     void setModel(const SimModel& model) { model_ = model; }
+    // 集群设备身份：ListIdentity 返回唯一序列号与产品名，供扫描区分不同设备。
+    void setIdentity(quint32 serial, const QString& productName);
     void stop();
 
 private slots:
@@ -63,6 +65,8 @@ private:
     QHash<QTcpSocket*, QByteArray> buffers_;
     QHash<QString, Tag> tags_;
     SimModel model_;
+    quint32 serial_ = 0x1234;
+    QString productName_ = QStringLiteral("AegisSim EtherNet/IP");
 };
 
 } // namespace aegis::sim

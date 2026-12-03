@@ -1,5 +1,6 @@
 #include "service/device_service.h"
 
+#include "control/motion_controller.h" // 实时闭环运动控制（motion 步骤）
 #include "infra/eip_client.h"        // EtherNet/IP CIP 显式报文
 #include "infra/modbus_rtu_client.h" // Modbus RTU 主站
 #include "infra/modbus_tcp_client.h" // Modbus TCP 主站
@@ -358,6 +359,8 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config,
 DeviceService::~DeviceService()
 {
     flushIngestSummary(); // 退出前保存最后不完整的一秒
+    delete motion_;       // 停掉实时控制线程（内部 join 后再释放）
+    motion_ = nullptr;
 
     if (borrowedThread_) {
         shutdownSharedThread();
@@ -367,9 +370,16 @@ DeviceService::~DeviceService()
     }
 
     if (thread_ != nullptr) {
-        thread_->quit();      // 请求事件循环退出
-        thread_->wait(3000);  // 最多等待 3 秒，防止程序卡死退出
-        thread_ = nullptr;    // 线程对象以 this 为父对象，随基类析构释放
+        // 先摘除环形缓冲，避免线程在退出过程中继续写入即将释放的内存。
+        ringPtr_.store(nullptr, std::memory_order_release);
+        thread_->quit(); // 请求事件循环退出
+        if (!thread_->wait(3000)) {
+            // 线程仍卡在阻塞调用里：再等一轮，仍未退出就放弃回收，
+            // 避免析构一个仍在运行的 QThread 触发 Qt fatal。
+            if (!thread_->wait(7000))
+                thread_->setParent(nullptr); // 有意泄漏，优先保证不崩溃
+        }
+        thread_ = nullptr; // 成功退出后随基类析构释放
     }
 }
 
@@ -442,6 +452,13 @@ void DeviceService::connectTcp(const QString& host, quint16 port)
     QMetaObject::invokeMethod(eip_, [client = eip_] {
         client->close();
     }, Qt::QueuedConnection);
+    // 串口 / OPC UA 也必须关闭，否则切换协议后两条链路会同时采集。
+    QMetaObject::invokeMethod(rtu_, [client = rtu_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(opcua_, [client = opcua_] {
+        client->close();
+    }, Qt::QueuedConnection);
 
     // 使用 lambda 形式跨线程调用：捕获 transport_ 与参数，在子线程执行。
     QMetaObject::invokeMethod(transport_, [transport = transport_, host, port] {
@@ -478,6 +495,9 @@ void DeviceService::connectModbusTcp(const QString& host, quint16 port, int unit
     QMetaObject::invokeMethod(eip_, [client = eip_] {
         client->close();
     }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(opcua_, [client = opcua_] {
+        client->close();
+    }, Qt::QueuedConnection);
 
     QMetaObject::invokeMethod(modbus_, [client = modbus_, host, port, unitId] {
         client->open(host, port, unitId);
@@ -510,6 +530,9 @@ void DeviceService::connectModbusRtu(const QString& portName, int baudRate, int 
         client->close();
     }, Qt::QueuedConnection);
     QMetaObject::invokeMethod(eip_, [client = eip_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(opcua_, [client = opcua_] {
         client->close();
     }, Qt::QueuedConnection);
 
@@ -1010,12 +1033,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
         const quint16 transaction = static_cast<quint16>(
             0x8000 | (nextSeq_.fetch_add(1) & 0x7FFF));
 
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-        }
+        registerAck(transaction);
 
         const int nodeValue = std::clamp(value, -32768, 32767);
 
@@ -1026,16 +1044,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
                                   },
                                   Qt::QueuedConnection);
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(std::max(1, timeoutMs)),
-            [this] { return ackReceived_; });
-        if (!received)
-            return false;
-
-        status = ackStatus_;
-        ackReceived_ = false;
-        return true;
+        return waitForAck(transaction, timeoutMs, &status, nullptr);
     }
 
     // ---- SCPI 模式：测试命令映射成 SCPI 指令 ----
@@ -1067,12 +1076,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
 
         const quint16 transaction = static_cast<quint16>(
             0x8000 | (nextSeq_.fetch_add(1) & 0x7FFF));
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-        }
+        registerAck(transaction);
 
         if (hexLogging_)
             emit logMessage(QStringLiteral("SCPI TX: %1").arg(QString::fromLatin1(commandText)));
@@ -1091,16 +1095,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
                                       Qt::QueuedConnection);
         }
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(std::max(1, timeoutMs)),
-            [this] { return ackReceived_; });
-        if (!received)
-            return false;
-
-        status = ackStatus_;
-        ackReceived_ = false;
-        return true;
+        return waitForAck(transaction, timeoutMs, &status, nullptr);
     }
 
     // ---- MQTT：命令发布到命令主题，QoS1 PUBACK 唤醒这里 ----
@@ -1130,12 +1125,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
 
         const quint16 transaction = static_cast<quint16>(
             0x8000 | (nextSeq_.fetch_add(1) & 0x7FFF));
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-        }
+        registerAck(transaction);
 
         const QString topic = lastMqttOptions_
                                   .value(QStringLiteral("cmdTopic"))
@@ -1153,16 +1143,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
                                   },
                                   Qt::QueuedConnection);
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(std::max(1, timeoutMs)),
-            [this] { return ackReceived_; });
-        if (!received)
-            return false;
-
-        status = ackStatus_;
-        ackReceived_ = false;
-        return true;
+        return waitForAck(transaction, timeoutMs, &status, nullptr);
     }
 
     // ---- EtherNet/IP：CIP Write Tag，应答通过 writeCompleted 唤醒 ----
@@ -1199,12 +1180,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
 
         const quint16 transaction = static_cast<quint16>(
             0x8000 | (nextSeq_.fetch_add(1) & 0x7FFF));
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-        }
+        registerAck(transaction);
 
         QMetaObject::invokeMethod(eip_,
                                   [client = eip_, transaction, tag, typeCode, writeValue] {
@@ -1213,16 +1189,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
                                   },
                                   Qt::QueuedConnection);
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(std::max(1, timeoutMs)),
-            [this] { return ackReceived_; });
-        if (!received)
-            return false;
-
-        status = ackStatus_;
-        ackReceived_ = false;
-        return true;
+        return waitForAck(transaction, timeoutMs, &status, nullptr);
     }
 
     // ---- Modbus 模式：测试命令映射成"写单个寄存器" ----
@@ -1243,12 +1210,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
         const std::uint16_t transaction = static_cast<std::uint16_t>(
             0x8000 | (nextSeq_.fetch_add(1) & 0x7FFF));
 
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-        }
+        registerAck(transaction);
 
         const auto registerValue = static_cast<quint16>(std::clamp(value, 0, 65535));
 
@@ -1266,16 +1228,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
                                       Qt::QueuedConnection);
         }
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(std::max(1, timeoutMs)),
-            [this] { return ackReceived_; });
-        if (!received)
-            return false;
-
-        status = ackStatus_;
-        ackReceived_ = false;
-        return true;
+        return waitForAck(transaction, timeoutMs, &status, nullptr);
     }
 
     // 把测试引擎的命令枚举映射成协议命令字。
@@ -1314,12 +1267,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
                           static_cast<int>(bytes.size()));
 
     // 先登记"我在等这个序号"，再发送，避免应答回得比登记还快。
-    {
-        std::lock_guard<std::mutex> lock(ackMutex_);
-        ackSeq_ = seq;
-        ackReceived_ = false;
-        ackStatus_ = 0xFF;
-    }
+    registerAck(seq);
 
     if (!thread_->isRunning())
         return false;
@@ -1335,16 +1283,7 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
     }, Qt::QueuedConnection);
 
     // 阻塞等待应答（带超时）。
-    std::unique_lock<std::mutex> lock(ackMutex_);
-    const bool received = ackCv_.wait_for(
-        lock, std::chrono::milliseconds(std::max(1, timeoutMs)),
-        [this] { return ackReceived_; });
-    if (!received)
-        return false;
-
-    status = ackStatus_;
-    ackReceived_ = false;
-    return true;
+    return waitForAck(seq, timeoutMs, &status, nullptr);
 }
 
 // =============================================================================
@@ -1380,13 +1319,7 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
             (cmd.trimmed().isEmpty() ? QStringLiteral("*IDN?") : cmd.trimmed()).toLatin1();
         const quint16 transaction = nextTransaction();
 
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-            ackText_.clear();
-        }
+        registerAck(transaction);
 
         if (hexLogging_)
             emit logMessage(QStringLiteral("SCPI TX: %1").arg(QString::fromLatin1(text)));
@@ -1397,31 +1330,22 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
                                   },
                                   Qt::QueuedConnection);
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(waitMs),
-            [this] { return ackReceived_; });
-        if (!received)
+        quint8 status = 0xFF;
+        QString replyText;
+        if (!waitForAck(transaction, waitMs, &status, &replyText))
             return fail(QStringLiteral("读取版本超时"));
-        if (ackStatus_ != 0)
+        if (status != 0)
             return fail(QStringLiteral("仪器未返回版本信息"));
 
         if (value)
-            *value = ackText_;
-        ackReceived_ = false;
+            *value = replyText;
         return true;
     }
 
     // ---- MQTT：返回版本主题最近一次文本（retained 或设备主动上报） ----
     if (mode_.load() == ConnectionMode::Mqtt) {
         const quint16 transaction = nextTransaction();
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-            ackText_.clear();
-        }
+        registerAck(transaction);
 
         QMetaObject::invokeMethod(mqtt_,
                                   [client = mqtt_, transaction, waitMs] {
@@ -1429,18 +1353,15 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
                                   },
                                   Qt::QueuedConnection);
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(waitMs),
-            [this] { return ackReceived_; });
-        if (!received)
+        quint8 status = 0xFF;
+        QString replyText;
+        if (!waitForAck(transaction, waitMs, &status, &replyText))
             return fail(QStringLiteral("读取版本超时"));
-        if (ackStatus_ != 0)
+        if (status != 0)
             return fail(QStringLiteral("设备未返回版本信息"));
 
         if (value)
-            *value = ackText_;
-        ackReceived_ = false;
+            *value = replyText;
         return true;
     }
 
@@ -1452,30 +1373,21 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
             return fail(QStringLiteral("未配置版本标签"));
 
         const quint16 transaction = nextTransaction();
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-            ackText_.clear();
-        }
+        registerAck(transaction);
 
         QMetaObject::invokeMethod(eip_, [client = eip_, transaction, tag] {
             client->readTag(transaction, tag);
         }, Qt::QueuedConnection);
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(waitMs),
-            [this] { return ackReceived_; });
-        if (!received)
+        quint8 status = 0xFF;
+        QString replyText;
+        if (!waitForAck(transaction, waitMs, &status, &replyText))
             return fail(QStringLiteral("读取版本超时"));
-        if (ackStatus_ != 0)
+        if (status != 0)
             return fail(QStringLiteral("设备未返回版本信息"));
 
         if (value)
-            *value = ackText_;
-        ackReceived_ = false;
+            *value = replyText;
         return true;
     }
 
@@ -1496,13 +1408,7 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
         const QByteArray data(reinterpret_cast<const char*>(bytes.data()),
                               static_cast<int>(bytes.size()));
 
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = seq;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-            ackText_.clear();
-        }
+        registerAck(seq);
 
         if (!thread_->isRunning())
             return fail(QStringLiteral("通信线程未运行"));
@@ -1516,16 +1422,13 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
             transport->send(data);
         }, Qt::QueuedConnection);
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(waitMs),
-            [this] { return ackReceived_; });
-        if (!received)
+        quint8 status = 0xFF;
+        QString replyText;
+        if (!waitForAck(seq, waitMs, &status, &replyText))
             return fail(QStringLiteral("读取版本超时"));
 
         if (value)
-            *value = ackText_;
-        ackReceived_ = false;
+            *value = replyText;
         return true;
     }
 
@@ -1534,13 +1437,7 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
         || mode_.load() == ConnectionMode::ModbusRtu) {
         const quint16 transaction = nextTransaction();
 
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-            ackText_.clear();
-        }
+        registerAck(transaction);
 
         if (!thread_->isRunning())
             return fail(QStringLiteral("通信线程未运行"));
@@ -1563,18 +1460,15 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
                                       Qt::QueuedConnection);
         }
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(waitMs),
-            [this] { return ackReceived_; });
-        if (!received)
+        quint8 status = 0xFF;
+        QString replyText;
+        if (!waitForAck(transaction, waitMs, &status, &replyText))
             return fail(QStringLiteral("读取版本超时"));
-        if (ackStatus_ != 0 || ackText_.isEmpty())
+        if (status != 0 || replyText.isEmpty())
             return fail(QStringLiteral("设备未返回版本寄存器"));
 
         if (value)
-            *value = ackText_;
-        ackReceived_ = false;
+            *value = replyText;
         return true;
     }
 
@@ -1586,13 +1480,7 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
             : QStringLiteral("ns=1;s=FirmwareVersion");
         const quint16 transaction = nextTransaction();
 
-        {
-            std::lock_guard<std::mutex> lock(ackMutex_);
-            ackSeq_ = transaction;
-            ackReceived_ = false;
-            ackStatus_ = 0xFF;
-            ackText_.clear();
-        }
+        registerAck(transaction);
 
         if (!thread_->isRunning())
             return fail(QStringLiteral("通信线程未运行"));
@@ -1603,18 +1491,15 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
                                   },
                                   Qt::QueuedConnection);
 
-        std::unique_lock<std::mutex> lock(ackMutex_);
-        const bool received = ackCv_.wait_for(
-            lock, std::chrono::milliseconds(waitMs),
-            [this] { return ackReceived_; });
-        if (!received)
+        quint8 status = 0xFF;
+        QString replyText;
+        if (!waitForAck(transaction, waitMs, &status, &replyText))
             return fail(QStringLiteral("读取版本超时"));
-        if (ackStatus_ != 0 || ackText_.isEmpty())
+        if (status != 0 || replyText.isEmpty())
             return fail(QStringLiteral("设备未返回版本节点"));
 
         if (value)
-            *value = ackText_;
-        ackReceived_ = false;
+            *value = replyText;
         return true;
     }
 
@@ -1741,27 +1626,68 @@ void DeviceService::onIngestCaptureFinished(quint64 captureId, int channel, bool
 }
 
 // =============================================================================
+// 命令应答：按序号精确匹配的等待表
+//
+// 同一链路可能同时有测试命令、版本查询在途，必须按序号定位，
+// 不能让后发起的请求覆盖先发起者的应答。
+// =============================================================================
+void DeviceService::registerAck(quint16 seq)
+{
+    std::lock_guard<std::mutex> lock(ackMutex_);
+    AckSlot slot;
+    slot.received = false;
+    slot.status = 0xFF;
+    pendingAcks_.insert(seq, slot);
+}
+
+bool DeviceService::waitForAck(quint16 seq, int timeoutMs, quint8* status, QString* text)
+{
+    std::unique_lock<std::mutex> lock(ackMutex_);
+    const bool received = ackCv_.wait_for(
+        lock, std::chrono::milliseconds(std::max(1, timeoutMs)),
+        [this, seq] {
+            const auto it = pendingAcks_.constFind(seq);
+            return it != pendingAcks_.constEnd() && it->received;
+        });
+
+    const auto it = pendingAcks_.find(seq);
+    if (it == pendingAcks_.end())
+        return false;
+    const AckSlot slot = it.value();
+    pendingAcks_.erase(it); // 无论成功还是超时都回收，避免残留
+
+    if (!received || !slot.received)
+        return false;
+    if (status != nullptr)
+        *status = slot.status;
+    if (text != nullptr)
+        *text = slot.text;
+    return true;
+}
+
+void DeviceService::deliverAck(quint16 seq, quint8 status, const QString& text)
+{
+    std::lock_guard<std::mutex> lock(ackMutex_);
+    const auto it = pendingAcks_.find(seq);
+    if (it == pendingAcks_.end() || it->received)
+        return; // 无等待者/重复应答：直接丢弃
+    it->received = true;
+    it->status = status;
+    it->text = text;
+    ackCv_.notify_all();
+}
+
+// =============================================================================
 // 自定义协议的 Info/Ack 帧：由收包 worker 解包后转发到主线程
 // =============================================================================
 void DeviceService::onCustomInfoFrame(quint16 seq, const QByteArray& text)
 {
-    std::lock_guard<std::mutex> lock(ackMutex_);
-    if (seq != ackSeq_)
-        return;
-    ackText_ = QString::fromUtf8(text).trimmed();
-    ackStatus_ = 0;
-    ackReceived_ = true;
-    ackCv_.notify_all();
+    deliverAck(seq, 0, QString::fromUtf8(text).trimmed());
 }
 
 void DeviceService::onCustomAckFrame(quint16 seq, quint8 status)
 {
-    std::lock_guard<std::mutex> lock(ackMutex_);
-    if (seq != ackSeq_)
-        return;
-    ackStatus_ = status;
-    ackReceived_ = true;
-    ackCv_.notify_all();
+    deliverAck(seq, status, QString());
 }
 
 void DeviceService::onStatsSnapshot(const aegis::service::DeviceStats& stats)
@@ -1799,13 +1725,7 @@ void DeviceService::onScpiQueryCompleted(quint16 transaction, bool ok, const QSt
     if (hexLogging_ && ok)
         emit logMessage(QStringLiteral("SCPI RX: %1").arg(response));
 
-    std::lock_guard<std::mutex> lock(ackMutex_);
-    if (transaction != ackSeq_)
-        return;
-    ackStatus_ = ok ? 0 : 0xFF;
-    ackText_ = ok ? response.trimmed() : QString();
-    ackReceived_ = true;
-    ackCv_.notify_all();
+    deliverAck(transaction, ok ? 0 : 0xFF, ok ? response.trimmed() : QString());
 }
 
 int DeviceService::sampleRateHz(const QString& linkId) const
@@ -1830,6 +1750,89 @@ int DeviceService::sampleRateHz(const QString& linkId) const
     return config_.sampleRateHz; // 自定义协议取设备配置
 }
 
+// =============================================================================
+// runMotion —— 实时闭环运动控制（motion 步骤）
+//
+// 仅自定义帧协议支持（SetpointStream/FeedbackStream 流式帧）。
+// MotionController 懒创建：只有真正跑运动流程才启动 1kHz 控制线程，
+// 避免 DeviceManager 为 1000 台设备各开一个实时线程。
+// 本函数在引擎线程同步等待；闭环由 MotionController 的独立线程完成。
+// =============================================================================
+test::MotionOutcome DeviceService::runMotion(const test::MotionSpec& spec,
+                                             const QString& linkId)
+{
+    Q_UNUSED(linkId) // 运动走本服务自己的控制通道，不跨链路路由
+    test::MotionOutcome outcome;
+
+    if (mode_.load() != ConnectionMode::CustomProtocol) {
+        outcome.error = QStringLiteral("运动控制仅支持自定义帧协议链路");
+        return outcome;
+    }
+    if (lastHost_.isEmpty() || lastPort_ == 0) {
+        outcome.error = QStringLiteral("尚未连接设备，无法发起运动");
+        return outcome;
+    }
+
+    if (motion_ == nullptr) {
+        motion_ = new control::MotionController();
+        connect(motion_, &control::MotionController::logMessage,
+                this, &DeviceService::logMessage);
+    }
+
+    motion_->connectTo(lastHost_, lastPort_);
+
+    control::MotionRequest request;
+    request.axis = spec.axis;
+    request.target = spec.target;
+    request.maxVelocity = spec.maxVelocity;
+    request.maxAccel = spec.maxAccel;
+    request.maxJerk = spec.maxJerk;
+    request.tolerance = spec.tolerance;
+    request.settleMs = spec.settleMs;
+    request.timeoutMs = spec.timeoutMs > 0 ? spec.timeoutMs : 5000;
+    request.torqueMode = spec.torqueMode;
+    motion_->startMotion(request);
+
+    // 控制线程每 1ms 消费一次命令，5ms 后快照必然反映本次运动
+    //（避免把上一次的 Settled 误判为本次结果）。
+    QThread::msleep(5);
+
+    const qint64 deadline =
+        QDateTime::currentMSecsSinceEpoch() + request.timeoutMs + 2000;
+    for (;;) {
+        const control::MotionSnapshot snapshot = motion_->snapshot();
+        switch (snapshot.phase) {
+        case control::MotionPhase::Settled:
+            outcome.ok = true;
+            outcome.finalError = snapshot.finalError;
+            outcome.maxFollowingError = snapshot.maxFollowingError;
+            outcome.rttMaxUs = snapshot.rttMaxUs;
+            return outcome;
+        case control::MotionPhase::Faulted:
+            outcome.error = snapshot.fault.isEmpty() ? QStringLiteral("运动故障")
+                                                     : snapshot.fault;
+            return outcome;
+        case control::MotionPhase::Stopped:
+            outcome.error = QStringLiteral("运动已停止");
+            return outcome;
+        default:
+            break;
+        }
+        if (QDateTime::currentMSecsSinceEpoch() > deadline) {
+            outcome.error = QStringLiteral("运动等待超时");
+            return outcome;
+        }
+        QThread::msleep(2);
+    }
+}
+
+void DeviceService::abortMotion(const QString& linkId)
+{
+    Q_UNUSED(linkId)
+    if (motion_ != nullptr)
+        motion_->stopMotion();
+}
+
 // 链路健康：入站时间由收包 worker 写入原子变量，界面线程直接读取。
 qint64 DeviceService::lastInboundAgeMs() const
 {
@@ -1847,13 +1850,7 @@ qint64 DeviceService::lastInboundAgeMs() const
 // =============================================================================
 void DeviceService::onWriteCompleted(quint16 transaction, bool ok, quint8 status)
 {
-    std::lock_guard<std::mutex> lock(ackMutex_);
-    if (transaction != ackSeq_)
-        return; // 过期应答，忽略
-
-    ackStatus_ = ok ? status : 0xFF; // 0xFF：链路失败/设备无响应
-    ackReceived_ = true;
-    ackCv_.notify_all();
+    deliverAck(transaction, ok ? status : 0xFF, QString());
 }
 
 // =============================================================================
@@ -1862,15 +1859,8 @@ void DeviceService::onWriteCompleted(quint16 transaction, bool ok, quint8 status
 void DeviceService::onModbusReadCompleted(quint16 transaction, bool ok,
                                           const QVector<quint16>& registers)
 {
-    std::lock_guard<std::mutex> lock(ackMutex_);
-    if (transaction != ackSeq_ || ackReceived_)
-        return; // 过期应答，忽略
-
-    if (ok)
-        ackText_ = decodeVersionRegisters(registers);
-    ackStatus_ = ok ? 0 : 0xFF;
-    ackReceived_ = true;
-    ackCv_.notify_all();
+    deliverAck(transaction, ok ? 0 : 0xFF,
+               ok ? decodeVersionRegisters(registers) : QString());
 }
 
 // =============================================================================
@@ -1878,15 +1868,7 @@ void DeviceService::onModbusReadCompleted(quint16 transaction, bool ok,
 // =============================================================================
 void DeviceService::onOpcUaReadCompleted(quint16 transaction, bool ok, const QString& text)
 {
-    std::lock_guard<std::mutex> lock(ackMutex_);
-    if (transaction != ackSeq_ || ackReceived_)
-        return; // 过期应答，忽略
-
-    if (ok)
-        ackText_ = text.trimmed();
-    ackStatus_ = ok ? 0 : 0xFF;
-    ackReceived_ = true;
-    ackCv_.notify_all();
+    deliverAck(transaction, ok ? 0 : 0xFF, ok ? text.trimmed() : QString());
 }
 
 } // namespace aegis::service

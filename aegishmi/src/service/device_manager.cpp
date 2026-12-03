@@ -198,6 +198,24 @@ public:
         return service != nullptr ? service->sampleRateHz(linkId) : 0;
     }
 
+    test::MotionOutcome runMotion(const test::MotionSpec& spec,
+                                  const QString& linkId) override
+    {
+        DeviceService* service = manager_->link(deviceId_, linkId);
+        if (service == nullptr) {
+            test::MotionOutcome outcome;
+            outcome.error = QStringLiteral("链路不存在：%1").arg(linkId);
+            return outcome;
+        }
+        return service->runMotion(spec, linkId);
+    }
+
+    void abortMotion(const QString& linkId) override
+    {
+        if (DeviceService* service = manager_->link(deviceId_, linkId))
+            service->abortMotion(linkId);
+    }
+
 private:
     DeviceManager* manager_ = nullptr;
     QString deviceId_;

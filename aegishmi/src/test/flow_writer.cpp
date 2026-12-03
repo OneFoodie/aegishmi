@@ -40,6 +40,8 @@ QString FlowWriter::actionText(StepAction action)
         return QStringLiteral("subFlow");
     case StepAction::Prompt:
         return QStringLiteral("prompt");
+    case StepAction::Motion:
+        return QStringLiteral("motion");
     case StepAction::Unknown:
         break;
     }
@@ -125,6 +127,16 @@ QJsonObject FlowWriter::stepToJson(const TestStep& step)
             params.insert(QStringLiteral("timeoutMs"), step.promptTimeoutMs);
         else
             params.remove(QStringLiteral("timeoutMs"));
+        break;
+    case StepAction::Motion:
+        params.insert(QStringLiteral("axis"), step.axis);
+        params.insert(QStringLiteral("target"), step.target);
+        params.insert(QStringLiteral("maxVelocity"), step.maxVelocity);
+        params.insert(QStringLiteral("maxAccel"), step.maxAccel);
+        params.insert(QStringLiteral("maxJerk"), step.maxJerk);
+        params.insert(QStringLiteral("tolerance"), step.tolerance);
+        params.insert(QStringLiteral("settleMs"), step.settleMs);
+        params.insert(QStringLiteral("torqueMode"), step.torqueMode);
         break;
     case StepAction::Assert:
     case StepAction::Unknown:

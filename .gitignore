@@ -22,5 +22,15 @@ aegishmi/out*.txt
 .vs/
 .vscode/
 .idea/
+.trae/
 *.user
 Thumbs.db
+
+# 测试视频等大文件不进 git（单文件 100MB 硬限制），用 GitHub Releases 或 LFS
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.wmv
+*.flv
+*.webm

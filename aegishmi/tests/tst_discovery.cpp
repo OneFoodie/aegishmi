@@ -161,7 +161,11 @@ void TstDiscovery::modbusProbeReadsDeviceId()
         QTcpSocket* socket = server.nextPendingConnection();
         connect(socket, &QTcpSocket::readyRead, socket, [socket] {
             const QByteArray request = socket->readAll();
-            if (request.size() < 12 || static_cast<quint8>(request.at(7)) != 0x2B)
+            // 正确请求为 11 字节：MBAP(7) + FC43/MEI/ReadDevId/ObjectId(4)
+            if (request.size() < 11 || static_cast<quint8>(request.at(7)) != 0x2B)
+                return;
+            // MBAP 长度字段 = 单元号(1) + PDU(4) = 5
+            if (static_cast<quint8>(request.at(5)) != 0x05)
                 return;
 
             QByteArray pdu;

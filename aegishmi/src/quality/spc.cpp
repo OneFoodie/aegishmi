@@ -12,8 +12,10 @@ namespace {
 // 单值-移动极差控制图常数（子组大小 n=2）：
 //   E2 = 2.66（单值图 3σ 限对应 MRbar 的倍数）
 //   D4 = 3.267（移动极差图的上控制限系数）
+//   d2 = 1.128（n=2 移动极差估计 σ 的除数）
 constexpr double kE2 = 2.66;
 constexpr double kD4 = 3.267;
+constexpr double kD2 = 1.128;
 
 } // namespace
 
@@ -45,14 +47,6 @@ SpcResult compute(const QVector<double>& values, bool hasUsl, double usl,
     if (values.size() < 2)
         return result;
 
-    // 样本标准差（n-1）：估计过程总体波动。
-    double variance = 0.0;
-    for (double value : values) {
-        const double diff = value - result.mean;
-        variance += diff * diff;
-    }
-    result.sigma = std::sqrt(variance / (values.size() - 1));
-
     // 移动极差：相邻两点差值绝对值。
     double mrSum = 0.0;
     result.movingRanges.reserve(values.size() - 1);
@@ -62,6 +56,10 @@ SpcResult compute(const QVector<double>& values, bool hasUsl, double usl,
         mrSum += range;
     }
     result.mrBar = mrSum / result.movingRanges.size();
+
+    // 统一波动口径：控制限与过程能力都用 MRbar/d2 估计 σ（X-MR 标准做法），
+    // 避免控制限按 MRbar、Cpk 按样本标准差两套口径导致结论互相矛盾。
+    result.sigma = result.mrBar / kD2;
 
     // 控制限：MRbar 为 0（数据完全不变）时控制限退化为均值线，避免所有点越限。
     const double spread = kE2 * result.mrBar;

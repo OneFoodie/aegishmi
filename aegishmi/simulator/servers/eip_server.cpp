@@ -128,6 +128,14 @@ quint16 EipServer::port() const
     return tcpServer_->serverPort();
 }
 
+void EipServer::setIdentity(quint32 serial, const QString& productName)
+{
+    serial_ = serial;
+    productName_ = productName;
+    tags_[QStringLiteral("Aegis.Version")].text =
+        QStringLiteral("AegisSim,EIP,%1").arg(serial);
+}
+
 void EipServer::stop()
 {
     timer_->stop();
@@ -423,9 +431,9 @@ QByteArray EipServer::listIdentityBody() const
     appendU16Le(identity, 1);      // product code
     appendU16Le(identity, 0x0100); // revision 1.0
     appendU16Le(identity, 0);      // status
-    appendU32Le(identity, 0x1234); // serial
+    appendU32Le(identity, serial_); // serial
 
-    QByteArray product = QStringLiteral("AegisSim EtherNet/IP").toUtf8();
+    QByteArray product = productName_.toUtf8();
     product.resize(32);
     identity.append(product);
     identity.append('\0'); // state

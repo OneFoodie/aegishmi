@@ -70,6 +70,12 @@ bool takeFrame(QByteArray& buffer, Frame& frame)
         return false;
 
     const int headerBytes = 1 + lengthBytes;
+    // 防御恶意/异常长度字段：单帧上限 16MB，超限直接丢弃缓冲，避免内存耗尽。
+    constexpr int kMaxFrameBytes = 16 * 1024 * 1024;
+    if (remaining < 0 || remaining > kMaxFrameBytes) {
+        buffer.clear();
+        return false;
+    }
     if (buffer.size() < headerBytes + remaining)
         return false;
 

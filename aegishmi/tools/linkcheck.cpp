@@ -12,11 +12,15 @@
 #include <QElapsedTimer>
 #include <QStringList>
 #include <QThread>
+#include <QVector>
 
+#include <atomic>
 #include <cstdio>
+#include <thread>
 
 #include "service/device_manager.h"
 #include "service/device_service.h"
+#include "test/test_engine.h"
 
 using namespace aegis;
 
@@ -94,8 +98,25 @@ int main(int argc, char* argv[])
         pumpEvents(50);
 
     const bool connected = allLinksConnected(manager);
-    if (connected)
-        pumpEvents(settleMs); // 留一点时间累计入站帧
+    if (connected) {
+        // 逐台连接是串行的，最后连上的设备累计帧数可能还是 0。
+        // 这里等到所有链路都有入站帧（最多 settle 或 3 秒），避免误判。
+        QElapsedTimer settle;
+        settle.start();
+        const int settleDeadline = settleMs > 0 ? qMax(settleMs, 3000) : 3000;
+        while (settle.elapsed() < settleDeadline) {
+            bool allHaveFrames = true;
+            for (const service::LinkHealth& item : manager.linkHealth()) {
+                if (item.frames == 0) {
+                    allHaveFrames = false;
+                    break;
+                }
+            }
+            if (allHaveFrames)
+                break;
+            pumpEvents(20);
+        }
+    }
 
     int failed = 0;
     const QVector<service::LinkHealth> health = manager.linkHealth();
@@ -118,5 +139,61 @@ int main(int argc, char* argv[])
     std::printf("summary: %d link(s), %d failed, elapsed %lld ms -> %s\n",
                 health.size(), failed, static_cast<long long>(timer.elapsed()),
                 failed == 0 ? "PASS" : "FAIL");
-    return failed == 0 ? 0 : 1;
+    if (failed != 0)
+        return 1;
+
+    // ---- 命令-应答往返：向下行发送"读版本"和"设电压"，校验设备返回 ----
+    // 必须放到工作线程：应答通过队列投递到主线程，主线程阻塞等待会死锁。
+    struct RoundTrip {
+        QString device;
+        QString version;
+        int ackStatus = -1;
+        bool versionOk = false;
+        bool ackOk = false;
+    };
+    QVector<RoundTrip> trips;
+    const QStringList deviceIds = manager.ids();
+    trips.reserve(deviceIds.size());
+
+    std::atomic<bool> done{false};
+    std::thread worker([&] {
+        for (const QString& id : deviceIds) {
+            RoundTrip trip;
+            trip.device = id;
+            const QStringList links = manager.linkIds(id);
+            service::DeviceService* svc =
+                links.isEmpty() ? nullptr : manager.link(id, links.first());
+            if (svc != nullptr) {
+                QString qerr;
+                trip.versionOk = svc->queryText(QString(), 2000, &trip.version, &qerr);
+                quint8 status = 0xFF;
+                trip.ackOk = svc->sendCommand(test::DeviceCommand::SetVout, 0, 5000, 2000,
+                                              status);
+                trip.ackStatus = static_cast<int>(status);
+                trip.ackOk = trip.ackOk && status == 0;
+            }
+            trips.append(trip);
+        }
+        done.store(true);
+    });
+    while (!done.load())
+        pumpEvents(10);
+    worker.join();
+
+    int roundTripFailed = 0;
+    std::printf("%-10s %-28s %-8s\n", "device", "version(rx)", "set(rx)");
+    for (const RoundTrip& trip : trips) {
+        const bool ok = trip.versionOk && trip.ackOk;
+        if (!ok)
+            ++roundTripFailed;
+        std::printf("%-10s %-28s %-8s\n",
+                    trip.device.toLocal8Bit().constData(),
+                    trip.versionOk ? trip.version.toLocal8Bit().constData() : "(timeout)",
+                    trip.ackOk ? "ack=0" : "FAIL");
+    }
+    std::printf("roundtrip: %d device(s), %d failed -> %s\n",
+                trips.size(), roundTripFailed,
+                roundTripFailed == 0 ? "PASS" : "FAIL");
+
+    return roundTripFailed == 0 ? 0 : 1;
 }

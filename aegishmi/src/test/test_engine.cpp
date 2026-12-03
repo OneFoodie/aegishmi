@@ -214,6 +214,9 @@ TestEngine::TestEngine(ITestDevice* device, ITestClock* clock, QObject* parent)
 void TestEngine::requestStop()
 {
     stopRequested_.store(true);
+    // 运动步骤在引擎线程同步等待：立即停机，让 runMotion 尽快返回。
+    if (device_ != nullptr)
+        device_->abortMotion();
 }
 
 RunResult TestEngine::run(const TestFlow& flow)
@@ -330,8 +333,13 @@ RunResult TestEngine::runFlow(const TestFlow& flow, int depth, bool emitProgress
             stepResult = executeStep(step, i, timeoutMs, flow.baseDir, depth);
             if (stepResult.status == StepStatus::Pass)
                 break;
-            if (stopRequested_.load())
+            if (stopRequested_.load()) {
+                // 用户中止：当前步骤尚未完成，按"中止"记录而不是判为失败，
+                // 避免把人为停机计入 FPY/不良统计。
+                stepResult.status = StepStatus::Aborted;
+                stepResult.message = QStringLiteral("已中止");
                 break;
+            }
 
             // 失败且还有重试机会：在消息里记录重试次数，便于追溯。
             if (attempt + 1 < attempts) {
@@ -494,12 +502,15 @@ StepResult TestEngine::executeStep(const TestStep& step, int index, int timeoutM
             break;
         }
 
-        if (step.expect.present
-            && ackStatus != static_cast<quint8>(step.expect.ackStatus)) {
+        // 未配置 expect 时默认要求 ACK 且状态码为 0，
+        // 避免设备返回 NAK/拒绝时仍被判为 PASS。
+        const quint8 expected =
+            step.expect.present ? static_cast<quint8>(step.expect.ackStatus) : 0;
+        if (ackStatus != expected) {
             status = StepStatus::Fail;
             message = QStringLiteral("应答状态 %1，期望 %2")
                           .arg(static_cast<int>(ackStatus))
-                          .arg(step.expect.ackStatus);
+                          .arg(static_cast<int>(expected));
         }
         break;
     }
@@ -712,6 +723,43 @@ StepResult TestEngine::executeStep(const TestStep& step, int index, int timeoutM
         if (!promptHandler_(step.promptText, step.promptTimeoutMs)) {
             status = StepStatus::Fail;
             message = QStringLiteral("操作员未确认（取消或等待超时）");
+        }
+        break;
+    }
+
+    case StepAction::Motion: {
+        MotionSpec spec;
+        spec.axis = step.axis;
+        spec.target = step.target;
+        spec.maxVelocity = step.maxVelocity;
+        spec.maxAccel = step.maxAccel;
+        spec.maxJerk = step.maxJerk;
+        spec.tolerance = step.tolerance;
+        spec.settleMs = step.settleMs;
+        spec.timeoutMs = timeoutMs;
+        spec.torqueMode = step.torqueMode;
+
+        const MotionOutcome outcome = device_->runMotion(spec, step.link);
+        if (!outcome.ok) {
+            status = StepStatus::Fail;
+            message = outcome.error.isEmpty() ? QStringLiteral("运动未完成") : outcome.error;
+            break;
+        }
+
+        // 最终误差作为实测值落库（报告与条件表达式 lastValue 可用）。
+        result.measured = outcome.finalError;
+        result.hasMeasured = true;
+        message = QStringLiteral("到位误差 %1，最大跟随误差 %2，RTT 峰值 %3 us")
+                      .arg(formatValue(outcome.finalError))
+                      .arg(formatValue(outcome.maxFollowingError))
+                      .arg(outcome.rttMaxUs, 0, 'f', 0);
+
+        if (step.expect.present && step.expect.hasMax
+            && outcome.finalError > step.expect.max) {
+            status = StepStatus::Fail;
+            message = QStringLiteral("最终误差 %1 超过上限 %2")
+                          .arg(formatValue(outcome.finalError),
+                               formatValue(step.expect.max));
         }
         break;
     }

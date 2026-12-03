@@ -282,8 +282,15 @@ public:
 
     // ---- 首件检验 ----
     // 运行结束后推进首件状态：PENDING → WAITING/REJECTED。
-    bool updateFaiAfterRun(const QString& orderNo, const QString& verdict,
+    // sn 非空时按"一码一件"去重：同一 SN 的复测不再重复计数；ABORTED 不改变首件状态。
+    bool updateFaiAfterRun(const QString& orderNo, const QString& sn, const QString& verdict,
                            QString* errorMessage = nullptr);
+    // 兼容旧调用（不按 SN 去重）。
+    bool updateFaiAfterRun(const QString& orderNo, const QString& verdict,
+                           QString* errorMessage = nullptr)
+    {
+        return updateFaiAfterRun(orderNo, QString(), verdict, errorMessage);
+    }
     // 确认首件合格（WAITING → CONFIRMED）。
     bool confirmFai(const QString& orderNo, const QString& user,
                     QString* errorMessage = nullptr);

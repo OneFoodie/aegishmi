@@ -1030,8 +1030,8 @@ bool TestRepository::closeWorkOrder(const QString& orderNo, QString* errorMessag
 // =============================================================================
 // 首件检验（FAI）
 // =============================================================================
-bool TestRepository::updateFaiAfterRun(const QString& orderNo, const QString& verdict,
-                                       QString* errorMessage)
+bool TestRepository::updateFaiAfterRun(const QString& orderNo, const QString& sn,
+                                       const QString& verdict, QString* errorMessage)
 {
     const WorkOrder order = findWorkOrder(orderNo);
     if (order.orderNo.isEmpty()) {
@@ -1044,25 +1044,40 @@ bool TestRepository::updateFaiAfterRun(const QString& orderNo, const QString& ve
     // WAITING / REJECTED 表示生产已锁定，不应再推进。
     if (order.faiStatus != QLatin1String("PENDING"))
         return true;
+    // 中止的运行不代表产品判定，不占用首件样本，也不改变首件状态。
+    if (verdict == QLatin1String("ABORTED"))
+        return true;
 
-    const int tested = order.faiTested + 1;
-    QString status = order.faiStatus;
-    if (verdict != QLatin1String("PASS"))
-        status = QStringLiteral("REJECTED");
-    else if (tested >= qMax(1, order.faiRequiredCount))
-        status = QStringLiteral("WAITING");
+    // 一码一件：同一 SN 的复测不再推进首件计数，避免一条 SN 反复测试刷满样本数。
+    // 本次运行已由 saveRun 落库，因此这里计数 > 1 即说明该 SN 之前已有运行记录。
+    if (!sn.trimmed().isEmpty()) {
+        QSqlQuery dup(db_);
+        dup.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM test_run WHERE work_order = ? AND sn = ?"));
+        dup.addBindValue(order.orderNo);
+        dup.addBindValue(sn.trimmed());
+        if (dup.exec() && dup.next() && dup.value(0).toInt() > 1)
+            return true;
+    }
 
+    // 条件原子更新：只有仍处于 PENDING 时才推进，避免并发下先查后写产生竞态。
+    // 判定与计数全部在 SQL 内完成，fai_tested 引用的是更新前的值。
     QSqlQuery query(db_);
     query.prepare(QStringLiteral(
-        "UPDATE work_order SET fai_tested = ?, fai_status = ? WHERE order_no = ?"));
-    query.addBindValue(tested);
-    query.addBindValue(status);
+        "UPDATE work_order SET fai_tested = fai_tested + 1,"
+        " fai_status = CASE"
+        "   WHEN ? <> 'PASS' THEN 'REJECTED'"
+        "   WHEN fai_tested + 1 >= MAX(1, fai_required_count) THEN 'WAITING'"
+        "   ELSE fai_status END"
+        " WHERE order_no = ? AND fai_status = 'PENDING'"));
+    query.addBindValue(verdict);
     query.addBindValue(order.orderNo);
     if (!query.exec()) {
         if (errorMessage != nullptr)
             *errorMessage = QStringLiteral("更新首件状态失败：%1").arg(query.lastError().text());
         return false;
     }
+    // 条件不满足（状态已被其它流程推进）视为幂等成功。
     return true;
 }
 
@@ -1208,11 +1223,14 @@ QVector<SpcPoint> TestRepository::spcPoints(const QString& orderNo,
 
     QSqlQuery query(db_);
     // 先按时间倒序取最近 limit 条，再反转成时间升序（控制图从左到右）。
+    // 只取首测的有效数据：中止的运行不含有效测量，复测会引入人工干预，
+    // 两者都不应混入过程波动。
     query.prepare(QStringLiteral(
         "SELECT s.measured, r.finished_at, r.sn"
         " FROM test_step s JOIN test_run r ON r.id = s.run_id"
         " WHERE r.work_order = ? AND r.flow_id = ? AND s.step_id = ?"
         "   AND s.has_measured = 1"
+        "   AND r.verdict <> 'ABORTED' AND r.retest = 0"
         " ORDER BY r.id DESC LIMIT ?"));
     query.addBindValue(orderNo.trimmed());
     query.addBindValue(flowId);
@@ -1674,6 +1692,7 @@ WorkOrderStats TestRepository::statsOfOrder(const QString& orderNo)
 
     // 去重 SN：每个 SN 取最早一次运行的判定，作为"首次通过"依据。
     // 用 id（自增、单调）而不是 started_at：后者按耗时回推，密集测试时可能乱序。
+    // 中止（ABORTED）不代表产品判定，统计口径中一律排除。
     QSqlQuery unitQuery(db_);
     unitQuery.prepare(QStringLiteral(
         "SELECT COUNT(*),"
@@ -1682,9 +1701,10 @@ WorkOrderStats TestRepository::statsOfOrder(const QString& orderNo)
         "   SELECT r.sn,"
         "     (SELECT r2.verdict FROM test_run r2"
         "       WHERE r2.work_order = r.work_order AND r2.sn = r.sn"
+        "       AND r2.verdict <> 'ABORTED'"
         "       ORDER BY r2.id ASC LIMIT 1) AS first_verdict"
         "   FROM test_run r"
-        "   WHERE r.work_order = ? AND r.sn <> ''"
+        "   WHERE r.work_order = ? AND r.sn <> '' AND r.verdict <> 'ABORTED'"
         "   GROUP BY r.sn)"));
     unitQuery.addBindValue(orderNo.trimmed());
     if (unitQuery.exec() && unitQuery.next()) {
@@ -1696,15 +1716,16 @@ WorkOrderStats TestRepository::statsOfOrder(const QString& orderNo)
                    ? static_cast<double>(stats.firstPassUnits) / stats.units
                    : 0.0;
 
-    // 待返修：每个 SN 看最近一次运行，仍非 PASS 的算待返修。
+    // 待返修：每个 SN 看最近一次有效（非中止）运行，仍非 PASS 的算待返修。
     QSqlQuery repairQuery(db_);
     repairQuery.prepare(QStringLiteral(
         "SELECT COUNT(*) FROM ("
         "  SELECT r.sn,"
         "    (SELECT r2.verdict FROM test_run r2"
         "      WHERE r2.work_order = r.work_order AND r2.sn = r.sn"
+        "      AND r2.verdict <> 'ABORTED'"
         "      ORDER BY r2.id DESC LIMIT 1) AS last_verdict"
-        "  FROM test_run r WHERE r.work_order = ? AND r.sn <> ''"
+        "  FROM test_run r WHERE r.work_order = ? AND r.sn <> '' AND r.verdict <> 'ABORTED'"
         "  GROUP BY r.sn) WHERE last_verdict <> 'PASS'"));
     repairQuery.addBindValue(orderNo.trimmed());
     if (repairQuery.exec() && repairQuery.next())

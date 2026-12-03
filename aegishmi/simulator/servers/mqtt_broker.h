@@ -27,6 +27,9 @@ public:
     bool listen(quint16 port);
     quint16 port() const;
     void setModel(const SimModel& model) { model_ = model; }
+    // 集群设备身份：保留发现消息里自报厂商/型号/序列号/版本。
+    void setIdentity(const QString& vendor, const QString& model, const QString& serial,
+                     const QString& version);
     void stop();
 
     // 测试/演示用：直接向所有匹配订阅者发布一条消息。
@@ -56,6 +59,10 @@ private:
     QHash<QTcpSocket*, Client> clients_;
     QMap<QString, QByteArray> retained_;
     SimModel model_;
+    QString vendor_ = QStringLiteral("AegisSim");
+    QString modelName_ = QStringLiteral("AegisSim MQTT");
+    QString serial_ = QStringLiteral("MQTT-0001");
+    QString version_ = QStringLiteral("1.0");
 };
 
 } // namespace aegis::sim

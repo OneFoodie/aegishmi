@@ -25,6 +25,7 @@ enum class StepAction {
     Plugin,      // 调用用户插件（独立进程 + JSON stdio），由插件返回判定结果
     SubFlow,     // TP-12a：调用另一个流程文件（相对当前方案所在目录）
     Prompt,      // TP-14：提示操作员确认（取消或超时按失败处理）
+    Motion,      // 实时闭环运动控制：轨迹 + 级联 PID，到位判定后进入下一步
     Unknown,     // 解析失败时的兜底值，校验阶段会报错
 };
 
@@ -42,6 +43,7 @@ enum class Metric {
 //   command：ackStatus
 //   measure：metric + min/max + unit
 //   readVersion：version（精确匹配）/ versionPattern（正则匹配），二者取其一
+//   motion：max（最终到位误差上限，可选）
 struct ExpectSpec {
     bool present = false;      // JSON 里是否写了 expect
     int ackStatus = 0;         // command 期望的应答状态码（0 = 成功）
@@ -84,6 +86,16 @@ struct TestStep {
     QString flowRef;           // subFlow：子流程文件（相对当前方案所在目录）
     QString promptText;        // prompt：提示操作员的文本
     int promptTimeoutMs = 0;   // prompt：确认等待时长，0 表示不限时
+
+    // ---- motion：实时闭环运动控制参数（缺省值与 control/motion_types.h 一致）----
+    int axis = 0;              // 轴号（0~255）
+    int target = 0;            // 目标位置
+    int maxVelocity = 20000;   // 速度上限
+    int maxAccel = 100000;     // 加速度上限
+    int maxJerk = 1000000;     // 加加速度上限（S 曲线）
+    int tolerance = 20;        // 到位容差（位置）
+    int settleMs = 200;        // 进入容差后需持续的时间才算到位
+    bool torqueMode = true;    // true = 力矩（加速度）闭环；false = 速度指令
 };
 
 // 一个完整测试流程。

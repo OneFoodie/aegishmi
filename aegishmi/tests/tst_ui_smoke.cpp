@@ -1,0 +1,294 @@
+// =============================================================================
+// tst_ui_smoke.cpp —— 主界面按钮响应冒烟测试（离屏）
+//
+// 目的：在没有真人操作的情况下，构建真实主窗口（含全部页面/服务/数据库），
+// 依次切换左侧导航的每个页面，点击当前页上所有可见且可用的按钮，
+// 确认槽函数不会崩溃、不会卡死、不会误关主窗口。
+//
+// 覆盖方式：
+//   1) 逐个点击导航按钮，并断言页签索引确实切换（页面切换功能可用）；
+//   2) 每页只枚举"该页自己的控件"并点击全部可见按钮（含禁用状态统计），
+//      避免顶部常驻按钮跳页导致其它页按钮被判为不可见而漏测；
+//   3) 顶部常驻按钮（报警入口/使用说明/检查更新等）单独一轮点击；
+//   4) 记录每页实际点击数量，数量过少直接失败，避免"假覆盖"。
+//
+// 不覆盖：
+//   - 真实网段扫描（发现设备/扫描），由 scripts/sim10_connect_test.ps1 覆盖；
+//   - 模态对话框内部按钮：点击父按钮后对话框会被看门狗自动取消，
+//     不进入"保存流程编辑/创建工单"等会写现场配置的深层操作。
+//
+// 模态对话框处理：点击"导出/确认/关于"等会弹出对话框并进入嵌套事件循环，
+// 用一个 60ms 的看门狗定时器自动关闭所有可见 QDialog，相当于用户点"取消"。
+// =============================================================================
+#include <QtTest>
+
+#include <QAbstractItemView>
+#include <QApplication>
+#include <QDialog>
+#include <QElapsedTimer>
+#include <QPushButton>
+#include <QTabWidget>
+#include <QTemporaryDir>
+#include <QTimer>
+
+#include "security/auth_service.h"
+#include "storage/system_repository.h"
+#include "ui/main_window.h"
+#include "ui/theme.h"
+
+using namespace aegis;
+
+namespace {
+
+// 左侧导航按钮：createNavigationRail 中设置 role=nav（可切换页面）。
+bool isNavButton(const QPushButton* button)
+{
+    return button->property("role").toString() == QLatin1String("nav");
+}
+
+// 发现设备按钮会把界面拖入真实网段扫描，改由模拟器脚本覆盖。
+bool shouldSkipButton(const QPushButton* button)
+{
+    const QString text = button->text();
+    return text.contains(QStringLiteral("发现")) || text.contains(QStringLiteral("扫描"));
+}
+
+// 自动关闭模态对话框：模拟用户取消，避免 exec() 阻塞测试。
+void closeVisibleDialogs()
+{
+    const auto widgets = QApplication::topLevelWidgets();
+    for (QWidget* widget : widgets) {
+        auto* dialog = qobject_cast<QDialog*>(widget);
+        if (dialog != nullptr && dialog->isVisible())
+            dialog->reject();
+    }
+}
+
+// 泵一轮事件循环：让槽函数的异步动作（定时器/网络/落库）落地。
+void pumpEvents(int ms)
+{
+    QElapsedTimer slice;
+    slice.start();
+    while (slice.elapsed() < ms)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+}
+
+} // namespace
+
+class TstUiSmoke : public QObject {
+    Q_OBJECT
+
+private slots:
+    void clicksAllButtons();
+};
+
+void TstUiSmoke::clicksAllButtons()
+{
+    ui::applyTheme(*qApp);
+
+    // 独立临时数据库：不改动本机现场数据。
+    QTemporaryDir dataDir;
+    QVERIFY(dataDir.isValid());
+
+    storage::SystemRepository repository;
+    QString error;
+    QVERIFY2(repository.open(dataDir.filePath(QStringLiteral("aegis.db")), &error),
+             qPrintable(error));
+
+    security::AuthService auth(&repository);
+    QVERIFY2(auth.seedDefaults(&error), qPrintable(error));
+    QVERIFY2(auth.login(QStringLiteral("admin"), QStringLiteral("admin123"), &error),
+             qPrintable(error));
+
+    ui::MainWindow window(&auth, &repository);
+    window.resize(1280, 800);
+    window.show();
+    QTest::qWait(100); // 让首帧、定时器与页面初始化完成
+
+    // 主页面页签：导航按钮与页签一一对应，用来断言"点击后确实切换了页面"。
+    auto* tabs = window.findChild<QTabWidget*>();
+    QVERIFY2(tabs != nullptr, "未找到主界面页签控件");
+
+    QList<QPushButton*> navButtons;
+    for (QPushButton* button : window.findChildren<QPushButton*>()) {
+        if (isNavButton(button))
+            navButtons.append(button);
+    }
+    QVERIFY2(navButtons.size() == tabs->count(),
+             qPrintable(QStringLiteral("导航按钮数与页签数不一致（%1 vs %2）")
+                            .arg(navButtons.size())
+                            .arg(tabs->count())));
+
+    // 看门狗：任何弹出的对话框 60ms 后自动取消。
+    QTimer watchdog;
+    connect(&watchdog, &QTimer::timeout, &window, [] { closeVisibleDialogs(); });
+    watchdog.start(60);
+
+    int totalClicked = 0;
+    int totalDisabled = 0;
+    int totalSkipped = 0;
+    QStringList failures;   // 会导致测试失败的问题
+    QStringList coverage;   // 每页实际点击数量（输出到日志便于核查）
+
+    // ---- 第 1 轮：逐页切换，点击该页自己的按钮 ----
+    for (int pageIndex = 0; pageIndex < navButtons.size(); ++pageIndex) {
+        QPushButton* nav = navButtons.at(pageIndex);
+        QWidget* page = tabs->widget(pageIndex);
+        if (!nav->isVisible()) {
+            // 角色权限导致该页隐藏（如非管理员的审计/用户页），不算缺陷。
+            coverage << QStringLiteral("%1=隐藏").arg(nav->text());
+            continue;
+        }
+
+        closeVisibleDialogs();
+        QTest::mouseClick(nav, Qt::LeftButton);
+        pumpEvents(40);
+
+        if (tabs->currentIndex() != pageIndex) {
+            failures << QStringLiteral("点击导航“%1”后页签未切换（当前 %2，期望 %3）")
+                            .arg(nav->text())
+                            .arg(tabs->currentIndex())
+                            .arg(pageIndex);
+            continue;
+        }
+
+        // 行相关按钮（导出/重置口令/改角色等）需要选中一行才可用：像真人一样
+        // 点击首行，否则这些按钮一直处于禁用态，测不到点击响应。
+        for (QAbstractItemView* view : page->findChildren<QAbstractItemView*>()) {
+            // 只处理页面上可见的列表/表格；跳过下拉框内部隐藏的弹出视图，
+            // 避免误改协议/语言等选择项。
+            if (!view->isVisible() || view->model() == nullptr
+                || view->model()->rowCount() == 0)
+                continue;
+            const QModelIndex first = view->model()->index(0, 0);
+            const QRect rect = view->visualRect(first);
+            if (rect.isValid() && !rect.isEmpty())
+                QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier,
+                                  rect.center());
+        }
+        pumpEvents(20);
+
+        // 点击前先统计该页可见按钮数：为 0 说明页面/布局异常，属于缺陷。
+        int visibleCount = 0;
+        for (QPushButton* button : page->findChildren<QPushButton*>()) {
+            if (button->isVisible())
+                ++visibleCount;
+        }
+        if (visibleCount == 0)
+            failures << QStringLiteral("页面“%1”没有任何可见按钮").arg(nav->text());
+
+        int pageClicked = 0;
+        int pageDisabled = 0;
+        QStringList clickedTexts;
+        QStringList disabledTexts;
+        const QList<QPushButton*> pageButtons = page->findChildren<QPushButton*>();
+        for (QPushButton* button : pageButtons) {
+            if (shouldSkipButton(button)) {
+                ++totalSkipped;
+                continue;
+            }
+            if (!button->isVisible())
+                continue;
+            if (!button->isEnabled()) {
+                ++totalDisabled;
+                ++pageDisabled;
+                disabledTexts << button->text();
+                continue;
+            }
+
+            // 个别按钮点击后可能跳到其它页（如"查看历史"），点下一个前切回来。
+            if (tabs->currentIndex() != pageIndex) {
+                QTest::mouseClick(nav, Qt::LeftButton);
+                pumpEvents(20);
+            }
+            // 点击可能导致本页控件重建，执行前再确认一次。
+            if (!button->isVisible() || !button->isEnabled())
+                continue;
+
+            QTest::mouseClick(button, Qt::LeftButton);
+            pumpEvents(30);
+            closeVisibleDialogs();
+
+            if (!window.isVisible()) {
+                failures << QStringLiteral("点击“%1”后主窗口被意外关闭")
+                                .arg(button->text());
+                break;
+            }
+            clickedTexts << button->text();
+            ++pageClicked;
+            ++totalClicked;
+        }
+
+        coverage << QStringLiteral("%1=%2[%3]禁用%4[%5]")
+                        .arg(nav->text())
+                        .arg(pageClicked)
+                        .arg(clickedTexts.join(QStringLiteral("|")))
+                        .arg(pageDisabled)
+                        .arg(disabledTexts.join(QStringLiteral("|")));
+        if (!window.isVisible())
+            break;
+    }
+
+    // ---- 第 2 轮：顶部常驻按钮（不属于任何页签） ----  ----
+    // 报警入口会切换到报警页，属于正常行为；这里只验证不崩溃。
+    int chromeClicked = 0;
+    QStringList chromeTexts;
+    for (QPushButton* button : window.findChildren<QPushButton*>()) {
+        if (isNavButton(button) || shouldSkipButton(button))
+            continue;
+        if (!button->isVisible() || !button->isEnabled())
+            continue;
+        bool insidePage = false;
+        for (QWidget* parent = button->parentWidget(); parent != nullptr;
+             parent = parent->parentWidget()) {
+            if (parent == tabs || tabs->indexOf(parent) >= 0) {
+                insidePage = true;
+                break;
+            }
+        }
+        if (insidePage)
+            continue;
+
+        QTest::mouseClick(button, Qt::LeftButton);
+        pumpEvents(30);
+        closeVisibleDialogs();
+        if (!window.isVisible()) {
+            failures << QStringLiteral("点击顶部“%1”后主窗口被意外关闭").arg(button->text());
+            break;
+        }
+        chromeTexts << button->text();
+        ++chromeClicked;
+        ++totalClicked;
+    }
+    if (!chromeTexts.isEmpty())
+        coverage << QStringLiteral("顶部=%1[%2]")
+                        .arg(chromeClicked)
+                        .arg(chromeTexts.join(QStringLiteral("|")));
+
+    watchdog.stop();
+
+    qInfo().noquote() << "UI 冒烟覆盖：" << coverage.join(QStringLiteral("，"));
+    qInfo() << "UI 冒烟合计：点击" << totalClicked << "个按钮，禁用"
+            << totalDisabled << "个，跳过" << totalSkipped << "个";
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QLatin1Char('\n'))));
+    // 总量下限：防止枚举/可见性判断再次失效造成"假覆盖"。
+    QVERIFY2(totalClicked >= 30,
+             qPrintable(QStringLiteral("实际点击的按钮数量过少（%1），覆盖不足：%2")
+                            .arg(totalClicked)
+                            .arg(coverage.join(QStringLiteral("，")))));
+}
+
+int main(int argc, char* argv[])
+{
+    // 离屏渲染：CI/无人值守机器上没有桌面也能跑，且不会弹出真实窗口。
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication app(argc, argv);
+    app.setApplicationName(QStringLiteral("AegisHMI"));
+    app.setOrganizationName(QStringLiteral("AegisLab"));
+
+    TstUiSmoke testCase;
+    return QTest::qExec(&testCase, argc, argv);
+}
+
+#include "tst_ui_smoke.moc"

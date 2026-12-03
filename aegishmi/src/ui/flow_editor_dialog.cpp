@@ -45,6 +45,8 @@ QString actionLabel(test::StepAction action)
         return QStringLiteral("子流程");
     case test::StepAction::Prompt:
         return QStringLiteral("操作员确认");
+    case test::StepAction::Motion:
+        return QStringLiteral("运动控制");
     case test::StepAction::Assert:
         return QStringLiteral("断言(未实现)");
     case test::StepAction::Unknown:
@@ -152,6 +154,8 @@ void FlowEditorDialog::buildUi()
     actionBox_->addItem(QStringLiteral("读取版本"), int(test::StepAction::ReadVersion));
     actionBox_->addItem(QStringLiteral("子流程"), int(test::StepAction::SubFlow));
     actionBox_->addItem(QStringLiteral("操作员确认"), int(test::StepAction::Prompt));
+    // motion 参数（target/tolerance 等）在 JSON 的 params 里编辑，此处只负责类型。
+    actionBox_->addItem(QStringLiteral("运动控制"), int(test::StepAction::Motion));
 
     timeoutSpin_ = new QSpinBox(propsGroup);
     timeoutSpin_->setRange(-1, 60000);

@@ -1,6 +1,8 @@
 #include "infra/eip_client.h"
 
 #include <QAbstractSocket>
+#include <QDateTime>
+#include <QDebug>
 #include <QJsonArray>
 #include <QTcpSocket>
 #include <QTimer>
@@ -173,9 +175,24 @@ void EipClient::onPollTick()
 {
     if (!opened_ || tags_.isEmpty())
         return;
-    // 上一轮还没收齐：跳过本周期，避免请求无限堆积。
-    if (cycleRemaining_ > 0)
-        return;
+    // 上一轮还没收齐：先判断是否超时。对端丢包时 cycleRemaining_ 永远不会归零，
+    // 若不设超时，轮询会永久卡死；超时后清掉未响应的轮询请求，重新发起本轮。
+    if (cycleRemaining_ > 0) {
+        constexpr qint64 kCycleTimeoutMs = 5000;
+        if (cycleStartedMs_ > 0
+            && QDateTime::currentMSecsSinceEpoch() - cycleStartedMs_ > kCycleTimeoutMs) {
+            for (auto it = pending_.begin(); it != pending_.end();) {
+                if (it.value().kind == PollRead)
+                    it = pending_.erase(it);
+                else
+                    ++it;
+            }
+            cycleRemaining_ = 0;
+            qWarning() << "EipClient: 轮询应答超时，已清理未响应请求";
+        } else {
+            return;
+        }
+    }
     startPoll();
 }
 
@@ -183,6 +200,7 @@ void EipClient::startPoll()
 {
     cycleValues_.clear();
     cycleRemaining_ = tags_.size();
+    cycleStartedMs_ = QDateTime::currentMSecsSinceEpoch();
     for (const QString& tag : tags_) {
         const quint16 transaction = nextPollTransaction();
         pending_.insert(transaction, Pending{PollRead, transaction, tag});

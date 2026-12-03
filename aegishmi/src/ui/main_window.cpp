@@ -1,6 +1,7 @@
 #include "ui/main_window.h"
 
 #include "security/auth_service.h"   // 当前用户与审计
+#include "core/fleet_layout.h"       // 模拟器虚拟设备端口→协议映射
 #include "service/alarm_monitor.h"   // 阈值报警
 #include "service/device_manager.h"  // 多设备管理
 #include "service/device_service.h"  // DeviceStats / ChunkRingBuffer 的完整定义
@@ -774,19 +775,25 @@ void MainWindow::refreshHeader()
 
     int total = 0;
     int online = 0;
+    int withData = 0;
     const QVector<service::LinkHealth> health = manager_->linkHealth();
     for (const service::LinkHealth& item : health) {
         ++total;
         if (item.connected)
             ++online;
+        if (item.frames > 0)
+            ++withData;
     }
 
     if (onlineChip_ != nullptr) {
-        onlineChip_->setText(QStringLiteral("链路 %1/%2 在线").arg(online).arg(total));
+        onlineChip_->setText(QStringLiteral("链路 %1/%2 在线 · 有数据 %3")
+                                 .arg(online)
+                                 .arg(total)
+                                 .arg(withData));
         setStatusTone(onlineChip_,
-                      total > 0 && online == total ? StatusTone::Ok
-                      : online > 0               ? StatusTone::Warn
-                                                 : StatusTone::Neutral);
+                      total > 0 && online == total && withData == total ? StatusTone::Ok
+                      : online > 0                                      ? StatusTone::Warn
+                                                                        : StatusTone::Neutral);
     }
 
     const int alarms = alarmMonitor_ != nullptr ? alarmMonitor_->openCount() : 0;
@@ -2052,6 +2059,17 @@ void MainWindow::discoverDevices()
             targets.append(target);
         }
     }
+    // 模拟器虚拟设备端口段：aegis_sim 在 127.0.0.1:10000-10999 监听 1000 台
+    // 多协议设备，协议按端口分配（见 core/fleet_layout.h），扫描即可全部发现。
+    for (int port = aegis::core::fleet::kBasePort;
+         port < aegis::core::fleet::kBasePort + aegis::core::fleet::kTotalCount; ++port) {
+        service::DiscoveryTarget target;
+        target.protocol = QString::fromLatin1(aegis::core::fleet::protocolKey(
+            aegis::core::fleet::protocolForPort(static_cast<quint16>(port))));
+        target.host = QStringLiteral("127.0.0.1");
+        target.port = static_cast<quint16>(port);
+        targets.append(target);
+    }
     targets.append(service::DiscoveryService::serialTargets());
 
     const QString scope = prefix.isEmpty()
@@ -2143,7 +2161,7 @@ void MainWindow::showDiscoveryResults()
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel,
                                          &dialog);
-    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("添加勾选设备"));
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("添加并连接勾选设备"));
     buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -2196,6 +2214,10 @@ void MainWindow::showDiscoveryResults()
         if (!manager_->reloadFleet(&error))
             appendLog(QStringLiteral("设备清单热加载失败：%1").arg(error));
     }
+
+    // 扫描添加后立即建立并保持连接（1000 台虚拟设备演示要求）。
+    if (added > 0)
+        manager_->connectAll();
 
     refreshDeviceList();
 

@@ -413,7 +413,8 @@ void IngestWorker::collectCapture(const std::int16_t* interleaved, int pointCoun
     if (channel < 0 || channel >= channelCount)
         return;
 
-    capture_.samples.reserve(capture_.samples.size() + static_cast<std::size_t>(pointCount));
+    // 直接 push_back：vector 按几何级数扩容，均摊 O(1)；
+    // 若每帧按 size+pointCount 精确 reserve，会退化成 O(n²) 拷贝。
     for (int i = 0; i < pointCount; ++i) {
         capture_.samples.push_back(
             interleaved[static_cast<std::size_t>(i) * channelCount

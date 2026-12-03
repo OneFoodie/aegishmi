@@ -4,6 +4,7 @@
 #include "service/device_manager.h"
 
 #include <QDateTime>
+#include <QDebug>
 
 namespace aegis::service {
 
@@ -52,29 +53,33 @@ void AlarmMonitor::onSummary(const QString& deviceId,
         if (channel.sampleCount <= 0)
             continue;
 
-        const double value = channel.avgValue;
+        // 瞬时越限判定：窗口内任一点越限即触发（min/max 保留毛刺），
+        // 而不是只看均值 —— 短时尖峰可能被均值抹平而漏报。
+        // 恢复则用反向极端值判定，天然形成去抖，避免单点毛刺反复进出报警。
+        const double peakHigh = channel.maxValue;
+        const double peakLow = channel.minValue;
         ChannelState& state = states[ch];
         const int previous = state.level;
         int next = previous;
 
         if (previous == 0) {
             // 正常态：越过阈值才进入报警。
-            if (meta.hasHigh && value > meta.high)
+            if (meta.hasHigh && peakHigh > meta.high)
                 next = 1;
-            else if (meta.hasLow && value < meta.low)
+            else if (meta.hasLow && peakLow < meta.low)
                 next = -1;
         } else if (previous > 0) {
-            // 高报警：回落到 high - deadband 以内才恢复；恢复后允许直接转低报警。
-            if (!meta.hasHigh || value <= meta.high - meta.deadband) {
+            // 高报警：整个窗口回落到 high - deadband 以内才恢复；恢复后允许直接转低报警。
+            if (!meta.hasHigh || peakLow <= meta.high - meta.deadband) {
                 next = 0;
-                if (meta.hasLow && value < meta.low)
+                if (meta.hasLow && peakLow < meta.low)
                     next = -1;
             }
         } else {
-            // 低报警：回升到 low + deadband 以上才恢复。
-            if (!meta.hasLow || value >= meta.low + meta.deadband) {
+            // 低报警：整个窗口回升到 low + deadband 以上才恢复。
+            if (!meta.hasLow || peakHigh >= meta.low + meta.deadband) {
                 next = 0;
-                if (meta.hasHigh && value > meta.high)
+                if (meta.hasHigh && peakHigh > meta.high)
                     next = 1;
             }
         }
@@ -82,6 +87,8 @@ void AlarmMonitor::onSummary(const QString& deviceId,
         if (next == previous)
             continue;
 
+        // 记录触发值：高报警取窗口峰值，低报警取窗口谷值，便于追溯真实越限量。
+        const double value = next > 0 ? peakHigh : (next < 0 ? peakLow : channel.avgValue);
         if (previous != 0)
             clearChannel(deviceId, state);
         // 搁置期内只抑制"新报警"，恢复仍照常处理，避免留下悬挂的未恢复记录。
@@ -122,8 +129,14 @@ void AlarmMonitor::raiseChannel(const QString& deviceId, const QString& deviceNa
     alarm.threshold = level > 0 ? meta.high : meta.low;
     alarm.raisedAtMs = QDateTime::currentMSecsSinceEpoch();
 
-    if (repository_ != nullptr)
+    if (repository_ != nullptr) {
         alarm.id = repository_->saveAlarm(alarm);
+        if (alarm.id <= 0) {
+            // 落库失败不阻断现场报警提示，但必须留痕，便于排查数据库/磁盘问题。
+            qWarning() << "AlarmMonitor: 报警记录落库失败" << deviceId << "CH" << channel
+                       << alarm.level << alarm.value;
+        }
+    }
 
     state.level = level;
     state.alarmId = alarm.id;
