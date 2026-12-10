@@ -22,7 +22,12 @@ aegishmi/out*.txt
 .vs/
 .vscode/
 .idea/
-.trae/
+/.trae/
+# aegishmi/.trae 仅纳入代码评审 Skill，其余本地配置继续忽略
+aegishmi/.trae/*
+!aegishmi/.trae/skills/
+aegishmi/.trae/skills/*
+!aegishmi/.trae/skills/code-review-standards/
 *.user
 Thumbs.db
 
