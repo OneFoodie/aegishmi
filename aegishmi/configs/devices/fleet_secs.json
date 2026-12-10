@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "devices": [
+    {
+      "id": "secs01",
+      "name": "SECS 模拟设备",
+      "protocol": "secs",
+      "host": "127.0.0.1",
+      "port": 5000,
+      "config": "active.json",
+      "autoConnect": true,
+      "options": {
+        "deviceId": 0,
+        "mdln": "AEGIS-HOST",
+        "softrev": "0.1.0",
+        "svids": [1001, 1002, 1003, 1004, 1005, 1006],
+        "ceids": [1001],
+        "pollMs": 500,
+        "linktestSec": 10,
+        "timeoutSec": 30
+      }
+    }
+  ]
+}

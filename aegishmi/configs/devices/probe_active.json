@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "channelCount": 20,
+  "sampleRateHz": 2,
+  "channels": [
+    { "name": "DieX", "unit": "", "description": "探针点位 X" },
+    { "name": "DieY", "unit": "", "description": "探针点位 Y" },
+    { "name": "ChuckTemp", "unit": "℃", "description": "卡盘温度" },
+    { "name": "ContactR", "unit": "mΩ", "description": "探针接触电阻" },
+    { "name": "WaferNo", "unit": "", "description": "晶圆序号" },
+    { "name": "TempSet", "unit": "℃", "description": "温度设定" },
+    { "name": "CardUsage", "unit": "次", "description": "探针卡累计使用次数" },
+    { "name": "CardLife", "unit": "10次", "description": "探针卡寿命次数；入库值=实际值×0.1，避免 int16 溢出", "gain": 0.1 },
+    { "name": "Force", "unit": "gf", "description": "针压" },
+    { "name": "CleanCount", "unit": "次", "description": "清针次数" },
+    { "name": "ChuckX", "unit": "mm", "description": "卡盘 X" },
+    { "name": "ChuckY", "unit": "mm", "description": "卡盘 Y" },
+    { "name": "ChuckZ", "unit": "mm", "description": "卡盘 Z" },
+    { "name": "Theta", "unit": "deg", "description": "卡盘 θ" },
+    { "name": "Vacuum", "unit": "", "description": "真空吸附：1=已吸附" },
+    { "name": "ControlState", "unit": "", "description": "GEM 控制状态：1=Offline 2=Local 3=Remote" },
+    { "name": "ProcessState", "unit": "", "description": "运行状态：1=Idle 2=Executing 3=Paused 4=Error" },
+    { "name": "LotID", "unit": "", "description": "文本项，曲线恒为 0，界面以文本展示" },
+    { "name": "WaferID", "unit": "", "description": "文本项，曲线恒为 0，界面以文本展示" },
+    { "name": "Recipe", "unit": "", "description": "文本项，曲线恒为 0，界面以文本展示" }
+  ]
+}

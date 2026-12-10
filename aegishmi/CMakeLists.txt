@@ -143,6 +143,10 @@ add_library(aegis_core STATIC
     src/protocol/modbus.h
     src/protocol/mqtt_packet.cpp
     src/protocol/mqtt_packet.h
+    src/protocol/secs2.cpp
+    src/protocol/secs2.h
+    src/protocol/hsms.cpp
+    src/protocol/hsms.h
     src/control/pid.h
     src/control/trajectory.cpp
     src/control/trajectory.h
@@ -175,6 +179,8 @@ add_library(aegis_core STATIC
     src/infra/mqtt_client.h
     src/infra/eip_client.cpp
     src/infra/eip_client.h
+    src/infra/secs_client.cpp
+    src/infra/secs_client.h
     src/infra/serial_transport.cpp
     src/infra/serial_transport.h
     src/service/device_service.cpp
@@ -287,6 +293,10 @@ set(AEGIS_UI_SOURCES
     src/ui/pdf_report.h
     src/ui/plugin_page.cpp
     src/ui/plugin_page.h
+    src/ui/probe_page.cpp
+    src/ui/probe_page.h
+    src/ui/wafer_map_view.cpp
+    src/ui/wafer_map_view.h
     src/ui/shift_page.cpp
     src/ui/shift_page.h
     src/ui/sop_dialog.cpp
@@ -330,6 +340,8 @@ qt_add_executable(aegis_sim
     simulator/servers/mqtt_broker.h
     simulator/servers/eip_server.cpp
     simulator/servers/eip_server.h
+    simulator/servers/secs_server.cpp
+    simulator/servers/secs_server.h
 )
 target_link_libraries(aegis_sim PRIVATE aegis_core)
 target_include_directories(aegis_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/simulator)

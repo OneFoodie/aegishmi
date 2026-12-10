@@ -17,6 +17,7 @@
 #include "protocol/modbus.h"      // Modbus TCP 请求解析/响应构造
 #include "servers/eip_server.h"   // EtherNet/IP 服务端
 #include "servers/mqtt_broker.h"  // MQTT Broker 服务端
+#include "servers/secs_server.h"  // SECS/GEM（HSMS-SS）设备端
 #include "fleet_server.h"         // 1000 台虚拟设备集群（自定义协议端口段）
 #include "sim_model.h"            // 各协议服务端共享的模拟量
 
@@ -825,9 +826,18 @@ int main(int argc, char* argv[])
     quint16 scpiPort = 5025; // SCPI-RAW 标准端口
     quint16 mqttPort = 1883; // MQTT Broker 标准端口
     quint16 eipPort = 44818; // EtherNet/IP 标准端口
+    quint16 hsmsPort = 5000; // SECS/GEM（HSMS-SS）标准端口
+    QString secsProfile = QStringLiteral("generic"); // generic / probe（探针台）
     int fleetCount = 1000;   // 虚拟设备集群规模：127.0.0.1 端口段各占一台
     quint16 fleetBasePort = 10000; // 集群起始端口（10000-10999）
     QString configPath;
+    // SECS 异常注入：用于验证上位机的失败、重连与报警路径。
+    int faultHcack = -1;
+    int faultAckc7 = -1;
+    int faultDropSec = 0;
+    int faultAlarmBurst = 0;
+    bool faultCorruptRecipe = false;
+    QString terminalText; // 通信建立后推送的设备终端消息（S10F1）
 
     const QStringList args = app.arguments();
     for (int i = 1; i < args.size(); ++i) {
@@ -847,12 +857,28 @@ int main(int argc, char* argv[])
             mqttPort = static_cast<quint16>(nextValue().toUShort());
         else if (arg == QLatin1String("--eip-port"))
             eipPort = static_cast<quint16>(nextValue().toUShort());
+        else if (arg == QLatin1String("--hsms-port"))
+            hsmsPort = static_cast<quint16>(nextValue().toUShort());
+        else if (arg == QLatin1String("--secs-profile"))
+            secsProfile = nextValue().toLower();
         else if (arg == QLatin1String("--fleet-count"))
             fleetCount = nextValue().toInt();
         else if (arg == QLatin1String("--fleet-base-port"))
             fleetBasePort = static_cast<quint16>(nextValue().toUShort());
         else if (arg == QLatin1String("--config"))
             configPath = nextValue();
+        else if (arg == QLatin1String("--fault-hcack"))
+            faultHcack = nextValue().toInt();
+        else if (arg == QLatin1String("--fault-ackc7"))
+            faultAckc7 = nextValue().toInt();
+        else if (arg == QLatin1String("--fault-drop-after"))
+            faultDropSec = nextValue().toInt();
+        else if (arg == QLatin1String("--fault-alarm-burst"))
+            faultAlarmBurst = nextValue().toInt();
+        else if (arg == QLatin1String("--fault-corrupt-recipe"))
+            faultCorruptRecipe = true;
+        else if (arg == QLatin1String("--terminal-text"))
+            terminalText = nextValue();
     }
 
     aegis::core::DeviceConfig config;
@@ -881,6 +907,35 @@ int main(int argc, char* argv[])
         const int started = fleet.listen(QHostAddress::LocalHost, fleetBasePort, fleetCount);
         qInfo("Fleet 虚拟设备：%d/%d 台已监听（127.0.0.1:%d 起，自定义协议）",
               started, fleetCount, static_cast<int>(fleetBasePort));
+    }
+
+    // 半导体设备模拟端：SECS/GEM（HSMS-SS），0 表示关闭。
+    aegis::sim::SecsServer secsServer;
+    if (hsmsPort != 0) {
+        if (secsProfile == QLatin1String("probe"))
+            secsServer.setProfile(aegis::sim::SecsServer::Profile::Probe);
+
+        aegis::sim::SecsServer::Faults faults;
+        faults.hcack = faultHcack;
+        faults.ackc7 = faultAckc7;
+        faults.dropAfterSec = std::max(0, faultDropSec);
+        faults.alarmBurst = std::max(0, faultAlarmBurst);
+        faults.corruptRecipe = faultCorruptRecipe;
+        secsServer.setFaults(faults);
+        if (!terminalText.isEmpty())
+            secsServer.setTerminalText(terminalText);
+        if (faultHcack >= 0 || faultAckc7 >= 0 || faultDropSec > 0 || faultAlarmBurst > 0
+            || faultCorruptRecipe) {
+            qInfo("SECS 异常注入已启用：hcack=%d ackc7=%d drop=%ds alarms=%d corrupt=%s",
+                  faultHcack, faultAckc7, faultDropSec, faultAlarmBurst,
+                  faultCorruptRecipe ? "on" : "off");
+        }
+
+        if (secsServer.listen(hsmsPort))
+            qInfo("SECS/GEM 模拟设备已监听: 0.0.0.0:%d（画像：%s）", hsmsPort,
+                  secsProfile == QLatin1String("probe") ? "探针台" : "通用仪表");
+        else
+            qWarning("SECS/GEM 端口 %d 监听失败", hsmsPort);
     }
 
     return app.exec();

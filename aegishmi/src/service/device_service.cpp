@@ -2,6 +2,7 @@
 
 #include "control/motion_controller.h" // 实时闭环运动控制（motion 步骤）
 #include "infra/eip_client.h"        // EtherNet/IP CIP 显式报文
+#include "infra/secs_client.h"       // SECS/GEM（HSMS-SS）半导体设备
 #include "infra/modbus_rtu_client.h" // Modbus RTU 主站
 #include "infra/modbus_tcp_client.h" // Modbus TCP 主站
 #include "infra/mqtt_client.h"       // MQTT 3.1.1 客户端
@@ -10,6 +11,7 @@
 #include "infra/tcp_transport.h"     // 需要完整类型才能 new 和连接信号
 #include "protocol/eip_cip.h"         // EtherNet/IP 数据类型常量
 #include "protocol/frame_codec.h"     // 自定义帧编解码（心跳/命令发送）
+#include "protocol/probe_contract.h"  // 探针台 SVID 下标/CEID/ALID 契约
 #include "service/io_thread_pool.h"   // 共享 I/O 线程的引用释放
 
 #include <QDateTime>
@@ -341,7 +343,108 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config,
     connect(eip_, &infra::EipClient::readCompleted,
             this, &DeviceService::onOpcUaReadCompleted, Qt::QueuedConnection);
 
-    // 15) 链路心跳：连接建立后按周期检查入站活性（默认 5 秒一次）。
+    // 15) SECS/GEM（HSMS-SS）客户端：Select → S1F13 → S1F3 轮询，
+    //     接收 S6F11 事件与 S5F1 报警；数值同样走标量入库链路。
+    secs_ = new infra::SecsClient();
+    secs_->moveToThread(thread_);
+    connect(thread_, &QThread::finished, secs_, &QObject::deleteLater);
+
+    connect(secs_, &infra::SecsClient::opened, this, [this] {
+        connected_ = true;
+        reconnectAttempt_ = 0;
+        reconnectPending_ = false;
+        ++reconnectToken_;
+        emit connectedChanged(true, QStringLiteral("已连接（SECS/GEM）"));
+        emit logMessage(QStringLiteral("SECS/GEM 会话建立"));
+    }, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::closed, this, [this] {
+        connected_ = false;
+        flushIngestSummary();
+        emit connectedChanged(false, QStringLiteral("未连接"));
+        emit logMessage(QStringLiteral("SECS/GEM 会话断开"));
+        scheduleReconnect();
+    }, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::failed, this, [this](const QString& reason) {
+        emit logMessage(QStringLiteral("SECS/GEM 错误：") + reason);
+        scheduleReconnect();
+    }, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::valuesUpdated,
+            ingest_, &IngestWorker::onScalarValues, Qt::DirectConnection);
+
+    // 探针台指标：按 probe_contract.h 的 SVID 下标取温度、接触电阻与点位。
+    connect(secs_, &infra::SecsClient::valuesUpdated, this,
+            [this](const QVector<double>& values, qint64) {
+                if (values.size() <= protocol::probe::kWaferNo)
+                    return;
+                emit probeMetrics(values.at(protocol::probe::kChuckTemp),
+                                  values.at(protocol::probe::kContactR),
+                                  static_cast<int>(values.at(protocol::probe::kWaferNo)),
+                                  static_cast<int>(values.at(protocol::probe::kDieX)),
+                                  static_cast<int>(values.at(protocol::probe::kDieY)));
+            }, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::statusValues, this,
+            &DeviceService::probeStatus, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::alarmRaised, this,
+            &DeviceService::probeAlarm, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::onlineRequestFinished, this,
+            [this](bool accepted, quint8 ack) { emit probeOnlineResult(accepted, ack); },
+            Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::remoteCommandFinished, this,
+            [this](const QString& cpName, bool accepted, quint8, const QString& detail) {
+                emit probeCommandResult(cpName, accepted, detail);
+            }, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::recipeSendFinished, this,
+            [this](const QString& ppid, bool accepted, quint8 ackc7) {
+                emit probeRecipeResult(ppid, accepted, ackc7);
+            }, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::recipeVerified, this,
+            [this](const QString& ppid, bool match, const QString& detail) {
+                emit probeRecipeVerified(ppid, match, detail);
+            }, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::terminalMessage, this,
+            &DeviceService::probeTerminalMessage, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::terminalMessageSent, this,
+            &DeviceService::probeTerminalSent, Qt::QueuedConnection);
+
+    // 通用 S6F11 事件：只有探针台的 CEID 才转成 probeEvent，其余由上层忽略/扩展。
+    connect(secs_, &infra::SecsClient::eventReport, this,
+            [this](quint32 ceid, const QVector<double>& values, const QStringList&, bool hasPass,
+                   bool pass) {
+                if (ceid != protocol::probe::kCeidDieDone
+                    && ceid != protocol::probe::kCeidWaferDone) {
+                    return;
+                }
+                if (values.size() <= protocol::probe::kWaferNo)
+                    return;
+                const int dieX = static_cast<int>(values.at(protocol::probe::kDieX));
+                const int dieY = static_cast<int>(values.at(protocol::probe::kDieY));
+                const int waferNo = static_cast<int>(values.at(protocol::probe::kWaferNo));
+                emit probeEvent(waferNo, dieX, dieY, hasPass ? pass : true);
+            }, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::alarmRaised, this,
+            [this](quint32 alid, bool set, const QString& text) {
+                emit logMessage(QStringLiteral("SECS 报警 ALID %1：%2 %3")
+                                    .arg(alid)
+                                    .arg(set ? QStringLiteral("发生") : QStringLiteral("清除"),
+                                         text));
+            }, Qt::QueuedConnection);
+
+    connect(secs_, &infra::SecsClient::logMessage, this,
+            &DeviceService::logMessage, Qt::QueuedConnection);
+
+    // 16) 链路心跳：连接建立后按周期检查入站活性（默认 5 秒一次）。
     heartbeatTimer_ = new QTimer(this);
     heartbeatTimer_->setInterval(heartbeatIntervalMs_);
     connect(heartbeatTimer_, &QTimer::timeout, this, &DeviceService::sendHeartbeat);
@@ -393,7 +496,7 @@ void DeviceService::shutdownSharedThread()
     QMetaObject::invokeMethod(ingest_, [this] {
         ringPtr_.store(nullptr, std::memory_order_release);
         const QList<QObject*> objects{
-            transport_, modbus_, rtu_, opcua_, scpi_, mqtt_, eip_, ingest_};
+            transport_, modbus_, rtu_, opcua_, scpi_, mqtt_, eip_, secs_, ingest_};
         for (QObject* object : objects) {
             if (object != nullptr)
                 object->deleteLater();
@@ -407,6 +510,7 @@ void DeviceService::shutdownSharedThread()
     scpi_ = nullptr;
     mqtt_ = nullptr;
     eip_ = nullptr;
+    secs_ = nullptr;
     ingest_ = nullptr;
 }
 
@@ -740,10 +844,118 @@ void DeviceService::connectEip(const QString& host, quint16 port,
     }, Qt::QueuedConnection);
 }
 
+// =============================================================================
+// connectSecs：SECS/GEM（HSMS-SS 主动模式）
+//
+// 连接成功后由 SecsClient 依次完成 Select、S1F13、S1F3 轮询与事件/报警接收；
+// 采样值走 valuesUpdated → IngestWorker 的标量入库链路，与其他协议一致。
+// =============================================================================
+void DeviceService::connectSecs(const QString& host, quint16 port,
+                                const QJsonObject& options)
+{
+    mode_ = ConnectionMode::Secs;
+    lastHost_ = host;
+    lastPort_ = port;
+    manualDisconnect_ = false;
+    reconnectAttempt_ = 0;
+    reconnectPending_ = false;
+    ++reconnectToken_;
+
+    QJsonObject effective = options;
+    if (effective.value(QStringLiteral("svids")).toArray().isEmpty()) {
+        QJsonArray svids;
+        for (int i = 0; i < std::max(1, config_.channelCount); ++i)
+            svids.append(1001 + i);
+        effective.insert(QStringLiteral("svids"), svids);
+    }
+    const int pollMs = std::clamp(
+        effective.value(QStringLiteral("pollMs")).toInt(1000), 100, 60000);
+    effective.insert(QStringLiteral("pollMs"), pollMs);
+    lastSecsOptions_ = effective;
+
+    if (!thread_->isRunning())
+        return;
+
+    QMetaObject::invokeMethod(transport_, [transport = transport_] {
+        transport->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(modbus_, [client = modbus_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(rtu_, [client = rtu_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(opcua_, [client = opcua_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(scpi_, [client = scpi_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(mqtt_, [client = mqtt_] {
+        client->close();
+    }, Qt::QueuedConnection);
+    QMetaObject::invokeMethod(eip_, [client = eip_] {
+        client->close();
+    }, Qt::QueuedConnection);
+
+    QMetaObject::invokeMethod(secs_, [client = secs_, host, port, effective] {
+        client->open(host, port, effective);
+    }, Qt::QueuedConnection);
+}
+
 void DeviceService::reportLinkUnavailable(const QString& reason)
 {
     emit logMessage(reason);
     emit connectedChanged(false, reason);
+}
+
+// =============================================================================
+// 探针台控制（P0）：请求 ONLINE 与安全类远程命令
+// 只允许 SECS 链路；命令的实际互锁/权限在界面层判断，这里负责转发到通信线程。
+// =============================================================================
+void DeviceService::probeRequestOnline()
+{
+    if (mode_.load() != ConnectionMode::Secs || secs_ == nullptr) {
+        emit probeOnlineResult(false, 0xFF);
+        return;
+    }
+    QMetaObject::invokeMethod(secs_, [client = secs_] { client->requestOnline(); },
+                              Qt::QueuedConnection);
+}
+
+void DeviceService::probeSendCommand(const QString& cpName,
+                                     const QVector<QPair<QString, QString>>& params)
+{
+    if (mode_.load() != ConnectionMode::Secs || secs_ == nullptr) {
+        emit probeCommandResult(cpName, false, QStringLiteral("当前链路不是 SECS"));
+        return;
+    }
+    const QString name = cpName.trimmed().toUpper();
+    QMetaObject::invokeMethod(secs_, [client = secs_, name, params] {
+        client->sendRemoteCommand(name, params);
+    }, Qt::QueuedConnection);
+}
+
+void DeviceService::probeDownloadRecipe(const QString& ppid, const QByteArray& content)
+{
+    if (mode_.load() != ConnectionMode::Secs || secs_ == nullptr) {
+        emit probeRecipeResult(ppid, false, 0xFF);
+        return;
+    }
+    QMetaObject::invokeMethod(secs_, [client = secs_, ppid, content] {
+        client->sendRecipe(ppid, content);
+    }, Qt::QueuedConnection);
+}
+
+void DeviceService::probeSendTerminalMessage(const QString& text)
+{
+    if (mode_.load() != ConnectionMode::Secs || secs_ == nullptr) {
+        emit probeTerminalSent(false);
+        return;
+    }
+    QMetaObject::invokeMethod(secs_, [client = secs_, text] {
+        client->sendTerminalMessage(text);
+    }, Qt::QueuedConnection);
 }
 
 void DeviceService::disconnectDevice()
@@ -802,6 +1014,13 @@ void DeviceService::closeCurrentLink()
 
     if (mode_.load() == ConnectionMode::EthernetIp) {
         QMetaObject::invokeMethod(eip_, [client = eip_] {
+            client->close();
+        }, Qt::QueuedConnection);
+        return;
+    }
+
+    if (mode_.load() == ConnectionMode::Secs) {
+        QMetaObject::invokeMethod(secs_, [client = secs_] {
             client->close();
         }, Qt::QueuedConnection);
         return;
@@ -911,6 +1130,15 @@ void DeviceService::reopen()
         QMetaObject::invokeMethod(eip_,
                                   [client = eip_, host = lastHost_, port = lastPort_,
                                    options = lastEipOptions_] {
+                                      client->open(host, port, options);
+                                  },
+                                  Qt::QueuedConnection);
+        break;
+    }
+    case ConnectionMode::Secs: {
+        QMetaObject::invokeMethod(secs_,
+                                  [client = secs_, host = lastHost_, port = lastPort_,
+                                   options = lastSecsOptions_] {
                                       client->open(host, port, options);
                                   },
                                   Qt::QueuedConnection);
@@ -1744,6 +1972,10 @@ int DeviceService::sampleRateHz(const QString& linkId) const
         return std::max(1, lastMqttRateHz_); // 事件驱动，取配置的上报频率
     case ConnectionMode::EthernetIp:
         return std::max(1, lastEipRateHz_); // 1 / pollMs
+    case ConnectionMode::Secs: {
+        const int pollMs = lastSecsOptions_.value(QStringLiteral("pollMs")).toInt(1000);
+        return std::max(1, 1000 / std::max(1, pollMs));
+    }
     case ConnectionMode::CustomProtocol:
         break;
     }

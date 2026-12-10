@@ -24,6 +24,7 @@
 #include "ui/theme.h"             // 全局主题与提示标签
 #include "ui/user_page.h"            // 用户管理
 #include "ui/waveform_view.h"        // 自绘波形控件
+#include "ui/probe_page.h"           // 探针台监控页
 
 #include <QAbstractAnimation>
 #include <QAbstractItemView>
@@ -402,6 +403,10 @@ void MainWindow::buildUi()
 
     tabs_->addTab(createMonitorPage(), tr("监控"));
 
+    // 探针台页：2D 晶圆图 + 温度/接触电阻/良率 + 事件流（SECS/GEM 设备）。
+    probePage_ = new ProbePage(auth_, this);
+    tabs_->addTab(probePage_, tr("探针台"));
+
     // 自动测试页需要访问设备服务（下发命令、采集窗口）与数据库（保存结果）。
     // 具体测试哪台设备由设备列表选择后调用 setDevice() 决定。
     testPage_ = new TestPage(repository_, auth_, stationConfig_, this);
@@ -547,6 +552,7 @@ void MainWindow::retranslateUi()
     if (tabs_ != nullptr) {
         tabs_->setTabText(TabDashboard, tr("生产"));
         tabs_->setTabText(TabMonitor, tr("监控"));
+        tabs_->setTabText(TabProbe, tr("探针台"));
         tabs_->setTabText(TabTest, tr("自动测试"));
         tabs_->setTabText(TabHistory, tr("历史"));
         tabs_->setTabText(TabTrend, tr("趋势"));
@@ -563,6 +569,7 @@ void MainWindow::retranslateUi()
         // 每个页签都给出悬停说明：不知道"这个页是干什么的"时不用翻文档。
         tabs_->setTabToolTip(TabDashboard, tr("工单切换、产量/良率、MES 上传状态、工步耗时 Top"));
         tabs_->setTabToolTip(TabMonitor, tr("设备连接、实时波形、链路健康、捕获/点检/报文诊断、运行日志"));
+        tabs_->setTabToolTip(TabProbe, tr("2D 晶圆图、点位判定、卡盘温度、接触电阻与探针事件"));
         tabs_->setTabToolTip(TabTest, tr("加载/编辑方案、SN 与料号校验、执行测试与单步调试"));
         tabs_->setTabToolTip(TabHistory, tr("按 SN/工单/方案/判定检索，导出 PDF/CSV"));
         tabs_->setTabToolTip(TabTrend, tr("秒级 min/max 包络与平均值曲线"));
@@ -614,7 +621,7 @@ QWidget* MainWindow::createNavigationRail()
 
     // 与页签顺序一一对应；文字统一在 syncNavigation 里跟随页签文案（支持多语言）。
     const char* const iconKinds[] = {
-        "production", "monitor", "test", "history", "trend",
+        "production", "monitor", "probe", "test", "history", "trend",
         "spc", "shift", "plugin", "alarm", "audit", "user",
     };
     const int kindCount = static_cast<int>(sizeof(iconKinds) / sizeof(iconKinds[0]));
@@ -674,6 +681,7 @@ void MainWindow::updatePageHeader(int index)
     static const QStringList subtitles = {
         QStringLiteral("工单、产量良率、MES 上传状态与瓶颈工步"),
         QStringLiteral("设备连接、实时波形、链路健康与诊断工具"),
+        QStringLiteral("晶圆图、点位判定与探针接触状态"),
         QStringLiteral("方案加载、SN/料号校验、执行与单步调试"),
         QStringLiteral("按 SN/工单/方案检索历史结果并导出报告"),
         QStringLiteral("秒级趋势包络与多通道对比"),
@@ -1539,6 +1547,8 @@ void MainWindow::onDeviceSelected(int row)
     pointsLastSecond_ = pointsAdded_; // 采样率统计从 0 重新开始
     if (testPage_ != nullptr)
         testPage_->setDevice(manager_, id);
+    if (probePage_ != nullptr)
+        probePage_->setDevice(manager_->device(id));
     if (service::DeviceService* device = manager_->device(id))
         device->setHexLogging(hexLogging_);
 

@@ -388,6 +388,13 @@ QIcon navIcon(const QString& kind, const QColor& color)
         painter.setBrush(color);
         painter.drawPolygon(play);
         painter.setBrush(Qt::NoBrush);
+    } else if (kind == QLatin1String("probe")) {
+        // 晶圆图：3x3 小方格
+        for (int row = 0; row < 3; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                painter.drawRect(QRectF(9.0 + col * 8.0, 9.0 + row * 8.0, 6.0, 6.0));
+            }
+        }
     } else if (kind == QLatin1String("history")) {
         painter.drawEllipse(QRectF(9, 9, 22, 22));
         painter.drawLine(QPointF(20, 14), QPointF(20, 21));

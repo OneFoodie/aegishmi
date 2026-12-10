@@ -57,6 +57,7 @@ class AuditPage;    // 审计页（见 audit_page.h）
 class DashboardPage; // 生产看板（见 dashboard_page.h）
 class SpcPage;       // SPC 控制图（见 spc_page.h）
 class PluginPage;    // 插件管理（见 plugin_page.h）
+class ProbePage;      // 探针台监控页（见 probe_page.h）
 class ShiftPage;     // 班组与交接班（见 shift_page.h）
 class UserPage;      // 用户管理（见 user_page.h）
 
@@ -153,6 +154,7 @@ private:
     enum TabIndex {
         TabDashboard = 0,
         TabMonitor,
+        TabProbe,
         TabTest,
         TabHistory,
         TabTrend,
@@ -178,6 +180,7 @@ private:
 
     QTabWidget* tabs_ = nullptr;
     DashboardPage* dashboardPage_ = nullptr;
+    ProbePage* probePage_ = nullptr;
     TestPage* testPage_ = nullptr;
     HistoryPage* historyPage_ = nullptr;
     TrendPage* trendPage_ = nullptr;

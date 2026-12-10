@@ -11,7 +11,9 @@
 #include <QHash>       // 待决应答表：按序号索引
 #include <QJsonObject> // 协议专属参数（MQTT topic 等）
 #include <QObject>  // Qt 对象基类（信号槽）
+#include <QPair>    // S2F41 CPVAL 参数对
 #include <QString>  // 日志/状态文本
+#include <QStringList> // 探针台文本状态（Lot/Wafer/Recipe）
 #include <QThread>  // 工作线程：承载 TCP 通信
 #include <QVector>  // Modbus 寄存器值
 
@@ -33,6 +35,7 @@ class OpcUaClient;     // OPC UA 客户端
 class ScpiClient;      // SCPI 仪器客户端（TCP）
 class MqttClient;      // MQTT 3.1.1 客户端（TCP）
 class EipClient;       // EtherNet/IP CIP 显式报文客户端
+class SecsClient;      // SECS/GEM（HSMS-SS）半导体设备客户端
 }
 
 namespace aegis::control {
@@ -41,7 +44,8 @@ class MotionController; // 实时闭环运动控制门面（懒创建，仅自�
 
 namespace aegis::service {
 
-// 通信协议类型：自定义帧协议 / Modbus TCP / Modbus RTU / OPC UA / SCPI 仪器。
+// 通信协议类型：自定义帧协议 / Modbus TCP / Modbus RTU / OPC UA / SCPI 仪器 /
+//              MQTT / EtherNet/IP / SECS-GEM（HSMS-SS）。
 enum class ConnectionMode {
     CustomProtocol,
     ModbusTcp,
@@ -50,6 +54,7 @@ enum class ConnectionMode {
     Scpi,
     Mqtt,
     EthernetIp,
+    Secs,
 };
 
 // =============================================================================
@@ -95,6 +100,19 @@ public:
     void connectMqtt(const QString& host, quint16 port, const QJsonObject& options);
     // 以 EtherNet/IP（CIP 显式报文）连接：周期 Read Tag 采样，Write Tag 下发设定值。
     void connectEip(const QString& host, quint16 port, const QJsonObject& options);
+    // 以 SECS/GEM（HSMS-SS 主动模式）连接：Select → S1F13 → S1F3 轮询，
+    // 接收 S6F11 事件与 S5F1 报警；options 见 infra/secs_client.h。
+    void connectSecs(const QString& host, quint16 port, const QJsonObject& options);
+    // 探针台控制（P0）：请求设备进入 Online-Remote。
+    void probeRequestOnline();
+    // 探针台安全命令（START/STOP/PAUSE/RESUME/ABORT），必须已处于 Remote。
+    // params 为 S2F41 的 CPVAL 参数（如 LOTID / WAFERID / PPID）。
+    void probeSendCommand(const QString& cpName,
+                          const QVector<QPair<QString, QString>>& params = {});
+    // 配方下发（S7F3/S7F4）：PPID + 内容，结果通过 probeRecipeResult 通知。
+    void probeDownloadRecipe(const QString& ppid, const QByteArray& content);
+    // 终端消息（S10F3/S10F4）：向设备屏幕推送一行文本。
+    void probeSendTerminalMessage(const QString& text);
     // 链路不可用（如缺少厂商 VISA 驱动）：只记录日志并通知连接失败，
     // 不影响其它设备/链路的运行。
     void reportLinkUnavailable(const QString& reason);
@@ -177,6 +195,23 @@ signals:
     // 异步采样完成/失败（从收包线程转发到主线程）。
     void sampleWindowReady(quint64 captureId, int channel, const QVector<qint16>& samples);
     void sampleWindowFailed(quint64 captureId, const QString& reason);
+    // 探针台（SECS/GEM）事件：单点测试完成（pass=false 表示该点失败）。
+    void probeEvent(int waferNo, int dieX, int dieY, bool pass);
+    // 探针台实时指标：卡盘温度、接触电阻、当前点位（来自 S1F3 采集值）。
+    void probeMetrics(double chuckTemp, double contactR, int waferNo, int dieX, int dieY);
+    // 探针台 S1F3 原始状态：numbers 与 texts 与 SVID 列表顺序对应。
+    void probeStatus(const QVector<double>& numbers, const QStringList& texts);
+    // 探针台报警（S5F1）：set=true 报警发生，false 清除。
+    void probeAlarm(quint32 alid, bool set, const QString& text);
+    // 探针台控制结果：ONLINE 请求与远程命令。
+    void probeOnlineResult(bool accepted, quint8 ack);
+    void probeCommandResult(const QString& cpName, bool accepted, const QString& detail);
+    void probeRecipeResult(const QString& ppid, bool accepted, quint8 ackc7);
+    // 配方回读校验（S7F5/S7F6）：match=false 时 detail 说明差异。
+    void probeRecipeVerified(const QString& ppid, bool match, const QString& detail);
+    // 终端消息：设备推送（S10F1/S10F3）与上位机下发结果（S10F4）。
+    void probeTerminalMessage(const QString& text);
+    void probeTerminalSent(bool accepted);
 
 private slots:
     // 写操作完成（Modbus 写寄存器 / OPC UA 写节点），用于唤醒 sendCommand。
@@ -236,6 +271,7 @@ private:
     infra::ScpiClient* scpi_ = nullptr;                 // SCPI 仪器客户端（归属 thread_）
     infra::MqttClient* mqtt_ = nullptr;                 // MQTT 客户端（归属 thread_）
     infra::EipClient* eip_ = nullptr;                   // EtherNet/IP 客户端（归属 thread_）
+    infra::SecsClient* secs_ = nullptr;                 // SECS/GEM 客户端（归属 thread_）
     std::atomic<ConnectionMode> mode_{ConnectionMode::CustomProtocol};
     // 实时运动控制（motion 步骤首个调用时才创建，避免每台设备都开 1kHz 线程）。
     control::MotionController* motion_ = nullptr;
@@ -290,6 +326,7 @@ private:
     QJsonObject lastMqttOptions_;
     int lastMqttRateHz_ = 10;
     QJsonObject lastEipOptions_;
+    QJsonObject lastSecsOptions_; // SECS 连接参数（设备 ID/SVID/CEID 等）
     int lastEipRateHz_ = 10;
 
     // ---- 心跳 ----

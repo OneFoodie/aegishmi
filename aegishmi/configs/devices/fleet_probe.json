@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "devices": [
+    {
+      "id": "probe01",
+      "name": "探针台-01",
+      "protocol": "secs",
+      "host": "127.0.0.1",
+      "port": 5000,
+      "config": "probe_active.json",
+      "autoConnect": true,
+      "options": {
+        "deviceId": 0,
+        "mdln": "AEGIS-HOST",
+        "softrev": "0.1.0",
+        "svids": [2101, 2102, 2103, 2104, 2105,
+                  2106, 2107, 2108, 2109, 2110,
+                  2111, 2112, 2113, 2114, 2115, 2116, 2117,
+                  2201, 2202, 2203],
+        "ceids": [2002, 2003],
+        "autoOnline": true,
+        "pollMs": 500,
+        "linktestSec": 10,
+        "timeoutSec": 30
+      }
+    }
+  ]
+}

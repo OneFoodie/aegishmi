@@ -955,6 +955,11 @@ void DeviceManager::applySpec(DeviceService* service, const LinkSpec& spec)
     } else if (spec.protocol == QLatin1String("ethernetIp")
                || spec.protocol == QLatin1String("eip")) {
         service->connectEip(spec.host, spec.port, spec.options);
+    } else if (spec.protocol == QLatin1String("secs")
+               || spec.protocol == QLatin1String("hsms")
+               || spec.protocol == QLatin1String("gem")) {
+        // 半导体设备 SECS/GEM（HSMS-SS 主动模式），默认端口 5000。
+        service->connectSecs(spec.host, spec.port == 0 ? 5000 : spec.port, spec.options);
     } else if (spec.protocol == QLatin1String("custom")) {
         service->connectTcp(spec.host, spec.port);
     } else {
