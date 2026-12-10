@@ -35,6 +35,7 @@ struct MotionRequest {
     double velTolerance = 500.0;  // 到位速度容差（计数/秒）
     int settleMs = 200;           // 进入容差后需保持的时长
     int timeoutMs = 5000;         // 整体超时
+    double watchdogMs = 5.0;      // 反馈看门狗：超过该时长无反馈判故障
     bool torqueMode = true;       // true=力矩级联（控制环在上位机）；false=速度模式
 };
 

@@ -1,15 +1,21 @@
 # AegisHMI —— 工业设备自动测试与监控上位机
 
-基于 **Qt 6 / C++17** 的单机上位机工程：多协议设备接入、10 kHz 多通道实时波形、
+基于 **Qt 6 / C++17** 的单机上位机工程：多协议设备接入（TCP 自定义 / Modbus / OPC UA / SCPI /
+MQTT / EtherNet/IP / SECS-GEM 探针台）、10 kHz 多通道实时波形、1 kHz 实时闭环运动控制、
 JSON 驱动的自动测试流程、质量闭环（SPC / FAI / Andon）、SQLite 追溯与 PDF/CSV 报告。
 
-工程自带设备模拟器与 10 台模拟仪表联调脚本，没有真实硬件也能完整演示。
+工程自带设备模拟器与 10 台模拟仪表联调脚本，没有真实硬件也能完整演示；模拟器还可一键拉起
+1000 台多协议虚拟设备集群用于扫描发现与压力演示。
 
 <img src="aegishmi/docs/images/screenshot.png" alt="AegisHMI 界面截图" width="960">
 
 ## 亮点
 
-- **设备接入**：TCP 自定义协议 / Modbus TCP / Modbus RTU / OPC UA / SCPI 仪器；多设备、多链路并发。
+- **设备接入**：TCP 自定义协议 / Modbus TCP / Modbus RTU / OPC UA / SCPI 仪器 / MQTT / EtherNet/IP /
+  SECS-GEM（HSMS-SS）；多设备、多链路并发，支持只读扫描发现后一键入网。
+- **半导体探针台**：S1F3 状态采集、S6F11 事件、S5F1 报警；Online/远程命令（START/RESUME/PAUSE/STOP/ABORT）、
+  配方下发与回读校验、终端消息；探针台页含晶圆图、温控/接触电阻/良率、探针卡寿命与活动报警。
+- **实时闭环运动控制**：1 kHz 专用控制线程、S 曲线轨迹 + 级联 PID、反馈看门狗/超时/到位判定。
 - **实时监控**：自绘波形（缩放、A/B 双游标、规格限叠加）、链路健康面板、报文诊断、原始波形 CSV。
 - **自动测试**：JSON 方案（命令/等待/测量/版本/脚本/插件/子流程/操作员确认），图形化编辑与单步调试。
 - **质量闭环**：工单与 SN 校验、料号防错、FAI、SPC Cp/Cpk、Andon 停线、报警确认与搁置。
@@ -73,11 +79,15 @@ $env:PATH = 'D:\Qt\Tools\mingw1310_64\bin;D:\Qt\6.8.3\mingw_64\bin;' + $env:PATH
 ctest --test-dir build-mingw --output-on-failure
 ```
 
-当前 14 个 Qt Test 目标全部通过。
+当前 21 个 Qt Test 目标全部通过。
 
 ## 说明
 
 - OPC UA 依赖 `third_party/open62541`，可用 `scripts/fetch_open62541.ps1` 获取；缺失时自动关闭该协议。
+- 探针台演示用 `configs/devices/fleet_probe.json`，模拟器加 `--secs-profile probe` 后
+  在 5000 端口提供 HSMS-SS 服务（通用 SECS 仪表画像不加该参数）。
 - 仓库不包含构建产物、第三方源码、日志与本地数据库。
 - MES 地址、工位/治具编号等均为演示配置（`aegishmi/configs`），请在现场按实际环境替换。
 - 默认账号与示例口令仅用于本地演示，部署前必须修改。
+- 代码评审规范见 `aegishmi/.trae/skills/code-review-standards/`（语言无关：C++/C#/Python，
+  含检查清单、标准索引与报告模板）。

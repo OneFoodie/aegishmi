@@ -81,17 +81,28 @@ bool Trajectory::start(double from, double to, double vMax, double aMax,
 
 bool Trajectory::sample(double dt, double* pos, double* vel)
 {
-    if (pos != nullptr)
-        *pos = pos_;
-    if (vel != nullptr)
-        *vel = done_ ? 0.0 : vel_;
-    if (!planned_)
+    if (!planned_) {
+        if (pos != nullptr)
+            *pos = pos_;
+        if (vel != nullptr)
+            *vel = vel_;
         return false; // 从未规划（或规划失败）
-    if (done_)
-        return true; // 已到位：恒返回目标值
-
-    if (!(dt > 0.0))
+    }
+    if (done_) {
+        if (pos != nullptr)
+            *pos = target_; // 已到位：恒返回目标值
+        if (vel != nullptr)
+            *vel = 0.0;
         return true;
+    }
+
+    if (!(dt > 0.0)) {
+        if (pos != nullptr)
+            *pos = pos_;
+        if (vel != nullptr)
+            *vel = vel_;
+        return true;
+    }
     dt = std::min(dt, kMaxStepSeconds);
     elapsed_ += dt;
 
@@ -131,16 +142,19 @@ bool Trajectory::sample(double dt, double* pos, double* vel)
         vel_ = 0.0;
         lastAccel_ = 0.0;
         done_ = true;
-        return true;
-    }
-
-    // 兜底：长时间未收敛（数值异常）直接吸附，避免参考轨迹悬而不决。
-    if (totalTime_ > 0.0 && elapsed_ > totalTime_ * 3.0 + 1.0) {
+    } else if (totalTime_ > 0.0 && elapsed_ > totalTime_ * 3.0 + 1.0) {
+        // 兜底：长时间未收敛（数值异常）直接吸附，避免参考轨迹悬而不决。
         pos_ = target_;
         vel_ = 0.0;
         lastAccel_ = 0.0;
         done_ = true;
     }
+
+    // 输出本拍推进后的设定值（含末拍吸附），保证 done() 时 pos == target()。
+    if (pos != nullptr)
+        *pos = pos_;
+    if (vel != nullptr)
+        *vel = vel_;
     return true;
 }
 

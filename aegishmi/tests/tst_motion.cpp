@@ -250,6 +250,9 @@ void TstMotion::closedLoopSettles()
     request.tolerance = 20.0;
     request.settleMs = 100;
     request.timeoutMs = 5000;
+    // 进程内模拟轴由测试线程的 processEvents 驱动，往返延迟受调度影响，
+    // 5ms 的现场看门狗在这里过紧；放宽到 100ms 只影响本用例的故障判定。
+    request.watchdogMs = 100.0;
     request.torqueMode = true;
     controller.startMotion(request);
 

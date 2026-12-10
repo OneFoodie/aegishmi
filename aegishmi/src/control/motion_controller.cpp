@@ -42,7 +42,9 @@ using protocol::StreamMode;
 
 // ---- 控制周期与保护 ----
 constexpr double kPeriodSeconds = 0.001;              // 1kHz
-constexpr double kWatchdogSeconds = 0.005;            // 5ms 无反馈 → 故障停机
+// 首帧反馈之前的启动宽限：连接建立/设备唤醒/线程调度可能让第一帧往返超过
+// watchdogMs，这段窗口内不按看门狗判定，持续无反馈仍由整体超时兜底。
+constexpr qint64 kFirstFeedbackGraceNs = 100'000'000LL; // 100ms
 constexpr qint64 kConnectTimeoutNs = 3'000'000'000LL; // 控制通道连接 3s 超时
 constexpr double kMaxDtSeconds = 0.05;                // dt 钳位：防调度卡顿导致积分爆炸
 
@@ -340,10 +342,15 @@ private:
         }
         lastTickNs_ = nowNs;
 
-        // 看门狗：发过设定值后 5ms 无反馈 → 故障停机。
-        if (framesSent_ > 0
-            && nowNs - lastFeedbackNs_
-                   > static_cast<qint64>(kWatchdogSeconds * 1e9)) {
+        // 看门狗：发过设定值后连续无反馈超过 watchdogMs → 故障停机。
+        // 首帧反馈到达前使用启动宽限，避免连接/唤醒延迟被误判为"设备失联"；
+        // 若设备始终无反馈，下面按 request_.timeoutMs 做整体超时。
+        const qint64 watchdogLimitNs =
+            framesReceived_ == 0
+                ? kFirstFeedbackGraceNs
+                : static_cast<qint64>(
+                      std::max(request_.watchdogMs, 1.0) * 1e6);
+        if (framesSent_ > 0 && nowNs - lastFeedbackNs_ > watchdogLimitNs) {
             enterFault(QStringLiteral("反馈看门狗超时（%1 ms 无反馈）")
                            .arg(static_cast<double>(nowNs - lastFeedbackNs_) / 1e6, 0,
                                 'f', 1));
@@ -374,6 +381,10 @@ private:
         }
 
         // 3) 下发设定值（不等 ACK，反馈帧隐式确认）。
+        //    首帧发出时刻重新起算看门狗：控制线程启动/调度抖动可能让第一拍
+        //    晚于 beginMotion 5ms 以上，若沿用 runStartNs_ 会误判为"无反馈"。
+        if (framesSent_ == 0)
+            lastFeedbackNs_ = nowNs;
         sendSetpoint(mode, command, spVel);
 
         // 4) 跟随误差统计（判定依据）。

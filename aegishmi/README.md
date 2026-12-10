@@ -1,9 +1,11 @@
 # AegisHMI —— 工业设备自动测试与监控上位机
 
-基于 Qt 6 / C++17 的上位机项目：连接设备（TCP 自定义协议 / Modbus TCP / Modbus RTU / OPC UA / SCPI 仪器）、
-10 kHz 多通道波形显示、JSON 配置的自动测试流程（支持图形化编辑与单步调试）、SQLite 历史记录与 CSV 导出。
+基于 Qt 6 / C++17 的上位机项目：连接设备（TCP 自定义协议 / Modbus TCP / Modbus RTU / OPC UA /
+SCPI 仪器 / MQTT / EtherNet/IP / SECS-GEM 探针台）、10 kHz 多通道波形显示、1 kHz 实时闭环运动控制、
+JSON 配置的自动测试流程（支持图形化编辑与单步调试）、SQLite 历史记录与 CSV/PDF 导出。
 
-配套设备模拟器（`aegis_sim`）可在没有真实硬件时完整演示链路，同时对外提供四种协议服务。
+配套设备模拟器（`aegis_sim`）可在没有真实硬件时完整演示链路，同时对外提供多种协议服务，
+并支持一键拉起 1000 台多协议虚拟设备集群（`--fleet-count`）用于扫描发现与压力演示。
 
 <img src="docs/images/screenshot.png" alt="AegisHMI 界面截图" width="960">
 
@@ -13,7 +15,13 @@
 
 | 模块 | 能力 | 状态 |
 |---|---|---|
-| 设备接入 | TCP 自定义协议、Modbus TCP、Modbus RTU（串口主站）、OPC UA、SCPI 仪器（SCPI-RAW over TCP，5025）；多设备并发（fleet 配置）；单设备多链路（主/辅链路独立采集与测量） | 已实现 |
+| 设备接入 | TCP 自定义协议、Modbus TCP、Modbus RTU（串口主站）、OPC UA、SCPI 仪器（SCPI-RAW over TCP，5025）、MQTT 3.1.1、EtherNet/IP（CIP 显式报文）、SECS/GEM（HSMS-SS）；多设备并发（fleet 配置）；单设备多链路（主/辅链路独立采集与测量） | 已实现 |
+| 设备发现 | 按协议批量只读探测（自定义端口段、Modbus 识别、SCPI `*IDN?`、MQTT/EtherNet/IP/OPC UA 身份），结果可一键加入设备清单 | 已实现 |
+| 半导体探针台 | S1F3 状态轮询、S6F11 事件、S5F1 报警；Online 请求与远程命令（START/RESUME/PAUSE/STOP/ABORT）、配方下发 + 回读校验、终端消息 | 已实现 |
+| 探针台监控页 | 晶圆图与点位良率、卡盘温控、接触电阻、探针卡寿命/针压/清针、机械位置、真空、GEM 控制/运行状态、活动报警与事件流 | 已实现 |
+| 实时闭环运动控制 | 1 kHz 专用控制线程：S 曲线轨迹 + 位置/速度级联 PID，反馈看门狗、整体超时、到位判定与跟随误差统计 | 已实现（控制库 + 集成测试） |
+| 多语言 | 中文 / English 运行期切换（QTranslator，无需重启；翻译缺失时回退中文） | 已实现 |
+| 版本检测 | 读取 version.json 比对版本并提示更新说明与包地址；可校验升级包 SHA-256（不在程序内静默覆盖） | 已实现 |
 | 协议解析 | 帧头/长度/序号/类型/负载/CRC16，粘包分包状态机 | 已实现 |
 | 数据采集 | 分块无锁环形缓冲（Chunk）、10 kHz × 6~64 通道（配置驱动） | 已实现 |
 | 波形增强 | 滚轮缩放（1~10 秒）、悬停读数、A/B 双游标 ΔT/ΔV、通道上下限虚线叠加 | 已实现 |
@@ -45,7 +53,7 @@
 | 操作审计 | 登录、连接、测试、工单、报警确认、报表导出等操作留痕，管理员可查 | 已实现 |
 | 阈值报警 | 通道高/低阈值 + 回差，报警事件落库、确认、设备列表 ⚠ 标记 | 已实现 |
 | 数据存储 | SQLite（WAL）：运行记录、秒级波形摘要（min/max/avg）、趋势查询、CSV/PDF 导出 | 已实现 |
-| 工程化 | CMake、14 个测试目标、windeployqt 打包、Inno Setup 脚本、Docker/CI | 已实现 |
+| 工程化 | CMake、21 个测试目标、windeployqt 打包、Inno Setup 脚本、Docker/CI | 已实现 |
 | 性能基准 | `aegis_bench` 解码/环形缓冲基准 + 性能报告 | 已实现 |
 
 明确不做：Web 端、云平台。
@@ -59,17 +67,19 @@ aegishmi/
 ├─ CMakeLists.txt              # 构建入口（可选启用 open62541）
 ├─ src/
 │  ├─ protocol/                # 帧格式、编解码状态机、CRC16、Modbus 编解码
-│  ├─ core/                    # 分块环形缓冲、设备通道配置、工位配置（station.json）
+│  ├─ core/                    # 分块环形缓冲、设备/通道配置（station.json）、集群端口布局、多语言
+│  ├─ control/                 # 实时闭环运动控制（S 曲线轨迹、PID、1kHz 控制线程）
 │  ├─ quality/                 # SPC 过程能力计算（Cp/Cpk、I-MR 控制图、判异规则）
-│  ├─ infra/                   # TCP/串口传输、Modbus TCP/RTU 主站、OPC UA 客户端、SCPI 仪器客户端
-│  ├─ service/                 # DeviceManager、DeviceService、AlarmMonitor、MesUploader
+│  ├─ infra/                   # TCP/串口传输、Modbus TCP/RTU、OPC UA、SCPI、MQTT、EtherNet/IP、SECS/GEM 客户端
+│  ├─ service/                 # DeviceManager、DeviceService、报警/上传/发现/更新检测
 │  ├─ security/                # 登录鉴权（AuthService）
 │  ├─ test/                    # 流程加载/校验/写回、执行引擎（含 script 动作）、设备抽象
 │  ├─ storage/                 # SQLite 仓储（运行/摘要/用户/审计/报警/工单/outbox）、异步写入
-│  ├─ ui/                      # 生产看板、监控、自动测试（含流程编辑器）、历史、趋势、报警、审计、登录框
+│  ├─ ui/                      # 生产看板、监控、探针台、自动测试（含流程编辑器）、历史、趋势、报警、审计
 │  └─ app/main.cpp             # 上位机入口
-├─ simulator/main.cpp          # 设备模拟器（9527 / 5020 / 4840 / 5025）
-├─ tests/                      # 14 个 QTest 测试目标
+├─ simulator/main.cpp          # 设备模拟器（9527 / 5020 / 4840 / 5025 / 1883 / 44818 / 5000）
+├─ simulator/fleet_server.*    # 1000 台多协议虚拟设备集群（端口 10000 起）
+├─ tests/                      # 21 个 QTest 测试目标
 ├─ tools/bench.cpp             # 性能基准
 ├─ configs/flows/*.json        # 示例测试方案
 ├─ configs/devices/*.json      # 通道配置（active.json）+ 设备清单（fleet.json）
@@ -132,7 +142,8 @@ scripts\deploy.bat
 ## 4. 运行与演示
 
 ```bat
-dist\aegis_sim.exe      :: 设备模拟器：9527（自定义协议）、5020（Modbus TCP）、4840（OPC UA）、5025（SCPI）
+dist\aegis_sim.exe      :: 设备模拟器：9527 自定义、5020 Modbus TCP、4840 OPC UA、5025 SCPI、
+                        :: 1883 MQTT、44818 EtherNet/IP、5000 SECS/GEM；--fleet-count 可拉起千台集群
 dist\aegis_hmi.exe      :: 上位机
 ```
 
@@ -156,7 +167,9 @@ dist\aegis_hmi.exe      :: 上位机
 8. "SPC"页选工单与测试项，查看 Cp/Cpk、控制图与判异结果；
 9. "班组"页查看当前班次/操作员资质，并记录交接班；
 10. "报警"页查看阈值报警、确认报警；设备列表出现 ⚠ 表示该设备有未恢复报警；
-11. 管理员还会看到"审计"（可导出 CSV）与"用户"页，用于追溯操作和管理账号。
+11. 管理员还会看到"审计"（可导出 CSV）与"用户"页，用于追溯操作和管理账号；
+12. 接入 SECS/GEM 探针台后，"探针台"页显示晶圆图、温控/接触电阻/探针卡/机械位置、活动报警与事件流，
+    并可执行 Online、开始/暂停/继续/停止/急停、配方下发与终端消息。
 
 默认账号（首次运行自动创建，口令只存盐 + SHA256 摘要）：
 
@@ -175,6 +188,9 @@ dist\aegis_hmi.exe      :: 上位机
 | Modbus RTU | 串口（需硬件/虚拟串口对） | 站号 + FC04/FC06 + CRC16，轮询周期 50 ms |
 | OPC UA | 4840 | 订阅 `ns=1;s=Channel0` ~ `ChannelN-1`（Double）；节点 0/1 可写（设定值），其余只读 |
 | SCPI 仪器 | 5025 | SCPI-RAW over TCP（按行）：`*IDN?`、`MEAS:VOLT:DC?`、`MEAS:CURR:DC?`、`SOUR:VOLT x`、`SOUR:CURR x`、`*RST` |
+| MQTT | 1883 | 每台设备一个最小 Broker：`aegis/data` 上报、`aegis/cmd` 下发、`aegis/ack` 应答、`aegis/version` 版本 |
+| EtherNet/IP | 44818 | CIP 显式报文：`Aegis.Vout / Aegis.Iout / Aegis.Reset / Aegis.Version` 标签 |
+| SECS/GEM | 5000 | HSMS-SS：S1F13/17、S1F3（SVID 轮询）、S6F11 事件、S5F1 报警、S2F41 命令、S7F3/5 配方、S10 终端消息；`--secs-profile probe` 切探针台画像 |
 
 无 GUI 时可用 `build-mingw\bin\aegis_opcua_probe.exe opc.tcp://127.0.0.1:4840 [0 7000]`
 验证订阅与写设定值。
@@ -230,7 +246,7 @@ aegis_hmi.exe
 }
 ```
 
-`protocol` 支持 `custom` / `modbus-tcp` / `modbus-rtu` / `opcua` / `scpi`。
+`protocol` 支持 `custom` / `modbus-tcp` / `modbus-rtu` / `opcua` / `scpi` / `mqtt` / `ethernetIp` / `secs`。
 SCPI 设备默认每 100 ms 发一次 `MEAS:VOLT:DC?`，把返回的电压乘以 `scpiScale`（默认 1，
 填 1000 表示 V→mV）后写入 CH0，供波形与判定使用。
 
@@ -681,6 +697,72 @@ PENDING（待首件） --连续 N 件 PASS--> WAITING（待确认） --主管确
 - 清单非空时，"自动测试"只接受清单内的 SN，否则提示"不在本工单发货清单内"；
 - 清单独立于运行记录，不影响历史数据；导入动作写审计（文件、条数）。
 
+### 4.27 探针台（SECS/GEM）
+
+探针台以 SECS/GEM（HSMS-SS）接入，设备清单见 `configs/devices/fleet_probe.json`
+（`protocol: "secs"`，`options` 配置 `deviceId / mdln / softrev / svids / ceids / autoOnline /
+pollMs / linktestSec / timeoutSec`）。
+
+- **状态采集**：S1F3 按 20 个 SVID 轮询（点位 X/Y、卡盘温度与设定、接触电阻、晶圆序号、
+  探针卡使用/寿命/针压/清针、卡盘 X/Y/Z/θ、真空、GEM 控制/运行状态、Lot/Wafer/Recipe），
+  SVID 下标统一由 `src/protocol/probe_contract.h` 定义，避免裸数字；
+- **事件与报警**：S6F11（2002 单点完成 / 2003 整片完成）驱动晶圆图与良率，S5F1 报警进入活动报警列表
+  （上限 200 条，双击确认写审计），设备断线重连后自动恢复 ONLINE 与订阅；
+- **控制**：先请求 ONLINE（S1F17/S1F18），再走 S2F41 远程命令 START / RESUME / PAUSE / STOP / ABORT，
+  以 HCACK=0 判定接受；控制与命令结果均写审计；
+- **配方**：S7F3 下发（PPID + 内容，等 ACKC7），接受后自动 S7F5/S7F6 回读并逐字节比对，
+  结果在事件流提示"回读校验通过/不一致"；
+- **终端消息**：S10F3/S10F4 向设备屏幕推送文本，设备侧 S10F1/S10F3 消息显示在事件流；
+- **联调**（无需真实设备）：
+
+```bat
+build-mingw\bin\aegis_sim.exe --secs-profile probe --fault-alarm-burst 2 --terminal-text "欢迎"
+set AEGIS_FLEET_CONFIG=%CD%\configs\devices\fleet_probe.json
+build-mingw\bin\aegis_hmi.exe
+```
+
+模拟器异常注入：`--fault-hcack N`（命令拒绝）、`--fault-ackc7 N`（配方拒绝）、
+`--fault-drop-after N`（N 秒后断链验证重连）、`--fault-alarm-burst N`（报警风暴）、
+`--fault-corrupt-recipe`（回读内容不一致）。细节见 [设备协议接入说明](docs/05_设备协议接入说明.md) 第 10 节。
+
+### 4.28 MQTT 与 EtherNet/IP
+
+`configs/devices/fleet_protocols.json` 同时演示两种新协议：
+
+```json
+{ "id": "mqtt1", "protocol": "mqtt", "host": "127.0.0.1", "port": 1883,
+  "options": { "dataTopic": "aegis/data", "cmdTopic": "aegis/cmd",
+               "ackTopic": "aegis/ack", "versionTopic": "aegis/version",
+               "qos": 1, "sampleHz": 10 } },
+{ "id": "eip1", "protocol": "ethernetIp", "host": "127.0.0.1", "port": 44818,
+  "options": { "pollMs": 100, "tags": ["CH0", "CH1"],
+               "tagVout": "Aegis.Vout", "tagIout": "Aegis.Iout",
+               "tagReset": "Aegis.Reset", "tagVersion": "Aegis.Version" } }
+```
+
+- MQTT：订阅数据主题入库，命令/复位/读版本走 cmd → ack 主题，按 `qos` 与 `sampleHz` 控制节奏；
+- EtherNet/IP：CIP 显式报文周期读标签作为通道采样，SET_VOUT / SET_IOUT / RESET / 读版本映射到配置的标签名。
+
+### 4.29 设备发现、多语言与版本检测
+
+- **设备发现**：按协议批量只读探测（自定义协议端口段、Modbus 识别、SCPI `*IDN?`、
+  MQTT/EtherNet/IP/OPC UA 身份），返回型号/序列号/版本与置信度，确认后加入设备清单；
+  探测过程不写 PLC/设备；
+- **多语言**：中文原文 + `translations/aegis_en_US.qm`，界面可运行期切换（无需重启），
+  翻译缺失时回退中文；
+- **版本检测**：读取 version.json（版本、说明、包地址、SHA-256）并与当前版本比较，
+  发现新版本在界面提示；只提示不静默覆盖，升级包摘要可校验。
+
+### 4.30 实时闭环运动控制
+
+`src/control` 提供 1 kHz 实时闭环控制库（供运动步骤/轴卡接入使用）：
+
+- 专用控制线程：绝对截止时刻调度，`timeBeginPeriod(1)` 保证 1 ms 周期；
+- S 曲线/梯形轨迹 + 位置环 P（带速度前馈）+ 速度环 PI（力矩模式）或直接速度指令；
+- 保护：反馈看门狗（`MotionRequest::watchdogMs`，默认 5 ms；首帧反馈前 100 ms 启动宽限）、
+  整体超时、指令限幅、到位判定（位置/速度容差 + 保持时间）；
+- `tst_motion` 覆盖 PID、轨迹收敛、负载编解码与"控制器 + 进程内模拟轴"的端到端到位。
+
 ---
 
 ## 5. 测试
@@ -699,6 +781,16 @@ ctest --test-dir build-mingw --output-on-failure
 | tst_modbus | MBAP/PDU、RTU CRC、异常码、半包 |
 | tst_opcua | 进程内 UA 服务端 + 客户端读节点、错误端点 |
 | tst_scpi | 进程内假仪器（QTcpServer）：查询应答、只写确认、无响应超时、周期轮询产出测量值 |
+| tst_mqtt | MQTT 剩余长度编解码边界、主题匹配、发布往返、半包等待、客户端订阅/发布 |
+| tst_eip | EtherNet/IP 报文往返、CIP 应答解析、客户端读写标签 |
+| tst_discovery | 只读探测（自定义/Modbus/SCPI/MQTT/EtherNet/IP 身份）与结果去重 |
+| tst_protocol_registry | 协议注册表：协议名/默认端口/连接参数与 SCPI 归一化 |
+| tst_modbus_driver | 设备管理器驱动路径：Modbus 连接、轮询、写寄存器与断线重连 |
+| tst_motion | PID、轨迹收敛、设定值/反馈负载编解码、控制器 + 进程内模拟轴端到端到位 |
+| tst_plugin | 插件隔离（独立进程 + JSON stdio）：清单、调用与超时 |
+| tst_update | 版本比较、version.json 解析、SHA-256 校验、离线跳过 |
+| tst_i18n | 翻译加载、关键文案、未知语言回退 |
+| tst_ui_smoke | 离屏构建主窗口，逐页切换并点击可见按钮，验证不崩溃/不卡死 |
 | tst_mes | 进程内 HTTP 假服务端：入队 → POST → SENT，未启用时不入队 |
 | tst_spc | Cp/Cpk、I-MR 控制限、越限/同侧/趋势判异、单点与零波动边界 |
 | tst_report | 工位配置解析（SOP/资质/班次/Andon/SPC/标签/报告）+ 单次/批量 PDF + 合格证标签 |
@@ -736,6 +828,9 @@ Modbus 模式下 SET_VOUT/SET_IOUT 映射为 FC06 写寄存器 0/1；
 OPC UA 模式下映射为写节点 0/1（Double，mV/mA）；
 SCPI 模式下 SET_VOUT → `SOUR:VOLT <V>`、SET_IOUT → `SOUR:CURR <A>`、RESET → `*RST`，
 测量值来自周期查询（默认 `MEAS:VOLT:DC?`）的结果乘 `scpiScale` 后写入 CH0。
+MQTT 模式下命令发到 `cmdTopic`（SET_VOUT/SET_IOUT/RESET 同上语义），等 `ackTopic` 应答；
+EtherNet/IP 模式下映射为写标签 `Aegis.Vout / Aegis.Iout / Aegis.Reset`，测量来自周期读标签；
+SECS/GEM 模式下远程控制走 S2F41、配方走 S7F3/S7F5，见 4.27 节。
 
 ---
 
@@ -743,6 +838,14 @@ SCPI 模式下 SET_VOUT → `SOUR:VOLT <V>`、SET_IOUT → `SOUR:CURR <A>`、RES
 
 - **Modbus RTU 运行期未验证**：本机没有串口/虚拟串口对，仅通过编解码单测与代码评审验证；
   有硬件时用 `connectModbusRtu("COM3", 9600, 1)` 即可。
+- **SECS/GEM 范围**：仅实现 HSMS-SS 主动模式；探针台画像使用演示契约（20 个 SVID、
+  CEID 2002/2003、ALID 3001），接实机需按厂商 SVID/CEID 表调整配置与映射；
+  GEM 覆盖状态/事件/报警/远程命令/配方下发回读，不含 S7F1/F2、S7F17/F18 等完整配方管理流程。
+- **MQTT**：3.1.1 最小实现（仅 TCP，无 TLS/遗嘱/持久会话）；**EtherNet/IP** 仅 CIP 显式报文，
+  不做 Class 1 隐式 I/O。
+- **实时闭环运动控制**：1 kHz 软件闭环（控制库 + 集成测试），尚未接入真实伺服/轴卡；
+  看门狗默认 5 ms，现场需按设备响应时间调整 `MotionRequest::watchdogMs`。
+- **设备发现**：只读探测（不写设备），结果需人工确认后加入清单。
 - **OPC UA 写入限制**：仅支持 Double 标量节点（0/1）；如需写 Float/Int 或有符号类型，需要扩展 `OpcUaClient::writeValue` 的类型分支。
 - **Linux / Docker / CI 脚本未在本机实际执行**（本机为 Windows），需推送到 GitHub 或在 Linux 上验证。
 - **脚本步骤**：同步执行，单个 `sleep` 上限 60 秒；不开放文件/网络访问，不提供脚本调试器；
@@ -778,7 +881,8 @@ SCPI 模式下 SET_VOUT → `SOUR:VOLT <V>`、SET_IOUT → `SOUR:CURR <A>`、RES
 | [概要设计](docs/02_概要设计.md) | 分层架构、线程模型、关键决策与权衡 |
 | [详细设计](docs/03_详细设计.md) | 数据结构、状态机、接口、时序、存储表结构 |
 | [测试方案与性能报告](docs/04_测试方案与性能报告.md) | 测试策略、覆盖矩阵、实测数据 |
-| [设备协议接入说明](docs/05_设备协议接入说明.md) | 自定义帧 / Modbus / OPC UA 的报文与映射 |
+| [设备协议接入说明](docs/05_设备协议接入说明.md) | 自定义帧 / Modbus / OPC UA / SCPI / SECS-GEM（含探针台、远程命令、配方与终端消息）的报文与映射 |
 | [功能对标与开发计划](docs/06_功能对标与开发计划.md) | 市场功能全景、P0/P1/P2 排期与完成状态 |
 | [待补全功能开发计划](docs/07_待补全功能开发计划.md) | 剩余功能（版本校验/多链路/多语言/自动更新/GPIB）的方案、批次与验收 |
+| [界面演示启动步骤](docs/08_界面演示启动步骤.md) | 模拟器与上位机的分步启动、演示路径与检查点 |
 | [测试流程与界面设计](docs/测试流程与界面设计.md) | JSON 流程格式、界面线框、里程碑 |
