@@ -1,5 +1,6 @@
 #include "service/device_manager.h"
 
+#include "engine/engine_facade.h"
 #include "service/device_service.h"
 #include "service/io_thread_pool.h"
 #include "test/test_device.h"
@@ -19,6 +20,17 @@
 namespace aegis::service {
 
 namespace {
+
+// v2 引擎直接支持的流式 TCP 协议；OPC UA / RTU / SECS 仍走旧执行器路径。
+bool supportsV2(const QString& protocol)
+{
+    return protocol == QLatin1String("custom")
+        || protocol == QLatin1String("modbusTcp")
+        || protocol == QLatin1String("scpi")
+        || protocol == QLatin1String("mqtt")
+        || protocol == QLatin1String("ethernetIp")
+        || protocol == QLatin1String("eip");
+}
 
 // 用设备级单链路字段合成一条主链路（旧 fleet.json 兼容路径）。
 LinkSpec linkFromSpec(const DeviceSpec& spec)
@@ -226,10 +238,42 @@ private:
 DeviceManager::DeviceManager(QObject* parent)
     : QObject(parent)
 {
+    // M5 开关：默认使用 v2 新引擎；AEGIS_ENGINE=legacy 可回退旧路径一个周期。
+    const QString mode = qEnvironmentVariable("AEGIS_ENGINE").trimmed().toLower();
+    const bool useV2 = mode != QLatin1String("legacy");
+    if (useV2) {
+        engine_ = new engine::EngineFacade(this);
+        engine_->start();
+        connect(engine_, &engine::EngineFacade::linkConnectionChanged, this,
+                [this](quint32 key, const QString&, const QString&, bool connected,
+                       const QString& detail) {
+                    onEngineConnectionChanged(key, connected, detail);
+                });
+        connect(engine_, &engine::EngineFacade::connectProgress, this,
+                &DeviceManager::connectProgress);
+        connect(engine_, &engine::EngineFacade::connectAllFinished, this,
+                &DeviceManager::connectAllFinished);
+        connect(engine_, &engine::EngineFacade::deviceLog, this,
+                &DeviceManager::deviceLog);
+        connect(engine_, &engine::EngineFacade::sampleWindowReady, this,
+                [this](const QString& deviceId, const QString& linkId, quint64 captureId,
+                       int channel, const QVector<qint16>& samples) {
+                    onEngineSampleWindowReady(deviceId, linkId, captureId, channel, samples);
+                });
+        connect(engine_, &engine::EngineFacade::sampleWindowFailed, this,
+                [this](const QString& deviceId, const QString& linkId, quint64 captureId,
+                       const QString& reason) {
+                    onEngineSampleWindowFailed(deviceId, linkId, captureId, reason);
+                });
+    }
 }
 
 DeviceManager::~DeviceManager()
 {
+    if (engine_ != nullptr) {
+        engine_->disconnect(this);
+        engine_->shutdown();
+    }
     // DeviceService 析构会停掉/释放通信线程，这里按顺序释放即可。
     for (Entry& entry : entries_)
         removeEntry(entry);
@@ -239,6 +283,9 @@ DeviceManager::~DeviceManager()
 void DeviceManager::removeEntry(Entry& entry)
 {
     for (LinkEntry& link : entry.links) {
+        if (link.engineLink && engine_ != nullptr)
+            engine_->removeLink(link.engineKey);
+        engineLinkPaths_.remove(link.engineKey);
         delete link.service;
         link.service = nullptr;
     }
@@ -369,6 +416,8 @@ bool DeviceManager::loadFleet(const QString& path, QString* error)
     for (Entry& entry : entries_)
         removeEntry(entry);
     entries_.clear();
+    if (engine_ != nullptr)
+        engine_->clearLinks();
     connectQueue_.clear();
     connectInFlight_.clear();
     if (connectTimer_ != nullptr)
@@ -491,14 +540,19 @@ void DeviceManager::applyDeviceUpdate(Entry* entry, const DeviceSpec& spec)
                 linkSpec.deviceConfigPath == spec.deviceConfigPath
                 ? entry->config
                 : loadDeviceConfig(linkSpec.deviceConfigPath);
-            entry->links.append(makeLinkEntry(entry->spec.id, linkSpec, linkConfig));
+            entry->links.append(makeLinkEntry(entry->spec.id, linkSpec, linkConfig,
+                                              entry->spec.name));
             continue;
         }
         if (sameLink(link->spec, linkSpec))
             continue;
         link->spec = linkSpec;
+        if (link->engineLink && engine_ != nullptr) {
+            engine_->updateLink(link->engineKey, spec.name, linkSpec.role,
+                                linkSpec.isMain(), linkSpec, entry->config);
+        }
         if (linkSpec.autoConnect)
-            applySpec(link->service, linkSpec);
+            applyLink(*entry, *link);
     }
 
     entry->spec = spec;
@@ -574,7 +628,7 @@ bool DeviceManager::addDevice(const DeviceSpec& spec, const core::DeviceConfig& 
         const core::DeviceConfig linkConfig = linkSpec.deviceConfigPath == spec.deviceConfigPath
             ? config
             : loadDeviceConfig(linkSpec.deviceConfigPath);
-        entry.links.append(makeLinkEntry(id, linkSpec, linkConfig));
+        entry.links.append(makeLinkEntry(id, linkSpec, linkConfig, spec.name));
     }
 
     entry.router = new LinkRouter(this, id);
@@ -585,11 +639,23 @@ bool DeviceManager::addDevice(const DeviceSpec& spec, const core::DeviceConfig& 
 // 创建一条链路服务并接好聚合信号（新增设备/新增链路/热加载共用）。
 DeviceManager::LinkEntry DeviceManager::makeLinkEntry(const QString& deviceId,
                                                      const LinkSpec& spec,
-                                                     const core::DeviceConfig& config)
+                                                     const core::DeviceConfig& config,
+                                                     const QString& deviceName)
 {
     LinkEntry link;
     link.spec = spec;
-    link.service = new DeviceService(this, config, acquireIoThread(spec, config));
+
+    if (engine_ != nullptr && supportsV2(spec.protocol)) {
+        link.engineLink = true;
+        link.service = new DeviceService(this, config, nullptr, true);
+        link.engineKey = engine_->registerLink(
+            deviceId, spec.id, deviceName.isEmpty() ? deviceId : deviceName,
+            spec.role, spec.isMain(), spec, config);
+        link.service->bindEngineProxy(engine_, link.engineKey);
+        engineLinkPaths_.insert(link.engineKey, qMakePair(deviceId, spec.id));
+    } else {
+        link.service = new DeviceService(this, config, acquireIoThread(spec, config));
+    }
 
     const QString linkId = spec.id;
     const bool isMain = spec.isMain();
@@ -739,7 +805,7 @@ void DeviceManager::connectDevice(const QString& id, const DeviceSpec& spec)
             if (link != nullptr) {
                 link->spec = linkSpec;
             } else {
-                entry->links.append(makeLinkEntry(id, linkSpec, entry->config));
+                entry->links.append(makeLinkEntry(id, linkSpec, entry->config, entry->spec.name));
             }
         }
     } else if (!entry->links.isEmpty()) {
@@ -760,7 +826,7 @@ void DeviceManager::connectDevice(const QString& id, const DeviceSpec& spec)
 
     for (LinkEntry& link : entry->links) {
         if (link.spec.autoConnect)
-            applySpec(link.service, link.spec);
+            applyLink(*entry, link);
     }
 }
 
@@ -776,7 +842,28 @@ void DeviceManager::connectLink(const QString& id, const QString& linkId, const 
 
     link->spec = spec;
     link->spec.id = linkId.isEmpty() ? link->spec.id : linkId;
-    applySpec(link->service, link->spec);
+    applyLink(*entry, *link);
+}
+
+void DeviceManager::applyLink(Entry& entry, LinkEntry& link)
+{
+    if (link.service == nullptr)
+        return;
+    if (link.engineLink && engine_ != nullptr) {
+        engine_->updateLink(link.engineKey, entry.spec.name, link.spec.role,
+                            link.spec.isMain(), link.spec, entry.config);
+        if (link.spec.protocol == QLatin1String("scpi")
+            && link.spec.scpiTransport.compare(QLatin1String("tcp"),
+                                               Qt::CaseInsensitive) != 0) {
+            link.service->deliverConnectedChanged(
+                false, QStringLiteral("SCPI 传输 %1 需要厂商驱动，当前版本未启用")
+                           .arg(link.spec.scpiTransport));
+            return;
+        }
+        engine_->connectLink(link.engineKey, link.spec);
+        return;
+    }
+    applySpec(link.service, link.spec);
 }
 
 void DeviceManager::disconnectLink(const QString& id, const QString& linkId)
@@ -809,6 +896,18 @@ void DeviceManager::disconnectDevice(const QString& id)
 // =============================================================================
 void DeviceManager::connectAll()
 {
+    if (engine_ != nullptr) {
+        // v2：批量调度由 ConnectionScheduler 负责；legacy 回退链路（OPC UA/RTU/SECS）直接连接。
+        for (Entry& entry : entries_) {
+            for (LinkEntry& link : entry.links) {
+                if (!link.engineLink && link.spec.autoConnect && link.service != nullptr)
+                    applySpec(link.service, link.spec);
+            }
+        }
+        engine_->connectAll();
+        return;
+    }
+
     if (connectTimer_ == nullptr) {
         connectTimer_ = new QTimer(this);
         connectTimer_->setSingleShot(true);
@@ -917,17 +1016,59 @@ void DeviceManager::disconnectAll()
     connectQueue_.clear();
     connectInFlight_.clear();
 
+    if (engine_ != nullptr)
+        engine_->disconnectAll();
     for (Entry& entry : entries_) {
         for (LinkEntry& link : entry.links) {
-            if (link.service != nullptr)
+            if (link.service != nullptr && (!link.engineLink || engine_ == nullptr))
                 link.service->disconnectDevice();
         }
     }
 }
 
+void DeviceManager::attachEngineSinks(storage::SummaryWriter* summaryWriter,
+                                      AlarmMonitor* alarmMonitor, const QString& dbPath)
+{
+    if (engine_ != nullptr)
+        engine_->setSinks(summaryWriter, alarmMonitor, dbPath);
+}
+
+void DeviceManager::shelveAlarm(const QString& deviceId, int channel, int minutes)
+{
+    if (engine_ != nullptr)
+        engine_->shelve(deviceId, channel, minutes);
+}
+
+void DeviceManager::onEngineConnectionChanged(quint32 key, bool connected,
+                                              const QString& detail)
+{
+    const auto path = engineLinkPaths_.value(key);
+    if (path.first.isEmpty())
+        return;
+    DeviceService* service = link(path.first, path.second);
+    if (service != nullptr)
+        service->deliverConnectedChanged(connected, detail);
+}
+
+void DeviceManager::onEngineSampleWindowReady(const QString& deviceId,
+                                              const QString& linkId, quint64 captureId,
+                                              int channel, const QVector<qint16>& samples)
+{
+    if (DeviceService* service = link(deviceId, linkId))
+        service->deliverSampleWindowReady(captureId, channel, samples);
+}
+
+void DeviceManager::onEngineSampleWindowFailed(const QString& deviceId,
+                                               const QString& linkId, quint64 captureId,
+                                               const QString& reason)
+{
+    if (DeviceService* service = link(deviceId, linkId))
+        service->deliverSampleWindowFailed(captureId, reason);
+}
+
 void DeviceManager::applySpec(DeviceService* service, const LinkSpec& spec)
 {
-    if (service == nullptr)
+    if (service == nullptr || service->isEngineProxy())
         return;
 
     if (spec.protocol == QLatin1String("modbusTcp")) {

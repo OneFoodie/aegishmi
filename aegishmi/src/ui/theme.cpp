@@ -331,7 +331,11 @@ void setTone(QWidget* widget, StatusTone tone)
 {
     if (widget == nullptr)
         return;
-    widget->setProperty("tone", toneText(tone));
+    const QString text = toneText(tone);
+    // 状态未变化时不触发整棵样式重新 polish，避免每秒/每次刷新造成抖动。
+    if (widget->property("tone").toString() == text)
+        return;
+    widget->setProperty("tone", text);
     // 属性变化后需要重新计算样式，否则颜色不会立即切换。
     widget->style()->unpolish(widget);
     widget->style()->polish(widget);
@@ -346,6 +350,8 @@ void setStatusTone(QLabel* label, StatusTone tone)
 void setButtonRole(QPushButton* button, const QString& role)
 {
     if (button == nullptr)
+        return;
+    if (button->property("role").toString() == role)
         return;
     button->setProperty("role", role);
     button->style()->unpolish(button);

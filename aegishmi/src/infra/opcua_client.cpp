@@ -282,7 +282,7 @@ void OpcUaClient::open(const QString&, const QStringList&)
     emit failed(QStringLiteral("当前构建未启用 OPC UA（缺少 third_party/open62541）"));
 }
 
-void OpcUaClient::close() = default;
+void OpcUaClient::close() {}
 
 void OpcUaClient::teardown() {}
 

@@ -1,5 +1,7 @@
 #include "service/device_service.h"
 
+#include "engine/engine_facade.h"
+
 #include "control/motion_controller.h" // 实时闭环运动控制（motion 步骤）
 #include "infra/eip_client.h"        // EtherNet/IP CIP 显式报文
 #include "infra/secs_client.h"       // SECS/GEM（HSMS-SS）半导体设备
@@ -55,10 +57,14 @@ QString decodeVersionRegisters(const QVector<quint16>& registers)
 // 构造函数：创建通信对象、迁移到子线程、建立信号槽连接、启动线程
 // =============================================================================
 DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config,
-                             QThread* ioThread)
+                             QThread* ioThread, bool engineProxy)
     : QObject(parent)
     , config_(config)
+    , engineProxyMode_(engineProxy)
 {
+    if (engineProxyMode_)
+        return; // v2 代理模式：不创建线程/协议对象/收包 worker
+
     // 线程归属：外部传入（IoThreadPool 借出）时共享，否则自建独占线程。
     if (ioThread != nullptr) {
         thread_ = ioThread;
@@ -461,6 +467,8 @@ DeviceService::DeviceService(QObject* parent, const core::DeviceConfig& config,
 // 顺序很重要：必须先停线程，否则子线程可能还在回调已销毁的对象。
 DeviceService::~DeviceService()
 {
+    if (engineProxyMode_)
+        return;
     flushIngestSummary(); // 退出前保存最后不完整的一秒
     delete motion_;       // 停掉实时控制线程（内部 join 后再释放）
     motion_ = nullptr;
@@ -514,9 +522,56 @@ void DeviceService::shutdownSharedThread()
     ingest_ = nullptr;
 }
 
+void DeviceService::bindEngineProxy(engine::EngineFacade* engine, quint32 key)
+{
+    engineProxy_ = engine;
+    engineKey_ = key;
+}
+
+void DeviceService::deliverConnectedChanged(bool connected, const QString& detail)
+{
+    if (engineProxyMode_ && engineProxy_ != nullptr)
+        connected_.store(connected);
+    emit connectedChanged(connected, detail);
+}
+
+void DeviceService::deliverSampleWindowReady(quint64 captureId, int channel,
+                                             const QVector<qint16>& samples)
+{
+    emit sampleWindowReady(captureId, channel, samples);
+}
+
+void DeviceService::deliverSampleWindowFailed(quint64 captureId, const QString& reason)
+{
+    emit sampleWindowFailed(captureId, reason);
+}
+
+bool DeviceService::isConnected() const
+{
+    if (engineProxyMode_)
+        return engineProxy_ != nullptr && engineProxy_->isLinkConnected(engineKey_);
+    return connected_.load();
+}
+
+bool DeviceService::hasRing() const
+{
+    if (engineProxyMode_)
+        return ring_ != nullptr;
+    return ring_ != nullptr;
+}
+
+int DeviceService::reconnectAttempts() const
+{
+    if (engineProxyMode_)
+        return engineProxy_ != nullptr ? engineProxy_->reconnectAttempts(engineKey_) : 0;
+    return reconnectAttempt_;
+}
+
 // 按需分配环形缓冲：界面观察/测试访问时才创建，后台链路只算摘要。
 core::ChunkRingBuffer* DeviceService::ring()
 {
+    if (engineProxyMode_)
+        return engineProxy_ != nullptr ? engineProxy_->ring(engineKey_) : nullptr;
     if (ring_ == nullptr) {
         ring_ = std::make_unique<core::ChunkRingBuffer>(config_.channelCount, 512, 256);
         ringPtr_.store(ring_.get(), std::memory_order_release);
@@ -533,6 +588,8 @@ core::ChunkRingBuffer* DeviceService::ring()
 // =============================================================================
 void DeviceService::connectTcp(const QString& host, quint16 port)
 {
+    if (engineProxyMode_)
+        return;
     mode_ = ConnectionMode::CustomProtocol;
     lastHost_ = host;
     lastPort_ = port;
@@ -572,6 +629,8 @@ void DeviceService::connectTcp(const QString& host, quint16 port)
 
 void DeviceService::connectModbusTcp(const QString& host, quint16 port, int unitId)
 {
+    if (engineProxyMode_)
+        return;
     mode_ = ConnectionMode::ModbusTcp;
     lastHost_ = host;
     lastPort_ = port;
@@ -610,6 +669,8 @@ void DeviceService::connectModbusTcp(const QString& host, quint16 port, int unit
 
 void DeviceService::connectModbusRtu(const QString& portName, int baudRate, int unitId)
 {
+    if (engineProxyMode_)
+        return;
     mode_ = ConnectionMode::ModbusRtu;
     lastSerialPort_ = portName;
     lastBaudRate_ = baudRate;
@@ -648,6 +709,8 @@ void DeviceService::connectModbusRtu(const QString& portName, int baudRate, int 
 // 断开连接：按当前协议投递到对应对象的线程。
 void DeviceService::connectOpcUa(const QString& endpoint)
 {
+    if (engineProxyMode_)
+        return;
     mode_ = ConnectionMode::OpcUa;
     lastEndpoint_ = endpoint;
     manualDisconnect_ = false;
@@ -696,6 +759,8 @@ void DeviceService::connectOpcUa(const QString& endpoint)
 void DeviceService::connectScpi(const QString& host, quint16 port,
                                 const QString& measureCommand, int pollMs, double scale)
 {
+    if (engineProxyMode_)
+        return;
     mode_ = ConnectionMode::Scpi;
     lastHost_ = host;
     lastPort_ = port;
@@ -748,6 +813,8 @@ void DeviceService::connectScpi(const QString& host, quint16 port,
 void DeviceService::connectMqtt(const QString& host, quint16 port,
                                 const QJsonObject& options)
 {
+    if (engineProxyMode_)
+        return;
     mode_ = ConnectionMode::Mqtt;
     lastHost_ = host;
     lastPort_ = port;
@@ -793,6 +860,8 @@ void DeviceService::connectMqtt(const QString& host, quint16 port,
 void DeviceService::connectEip(const QString& host, quint16 port,
                                const QJsonObject& options)
 {
+    if (engineProxyMode_)
+        return;
     mode_ = ConnectionMode::EthernetIp;
     lastHost_ = host;
     lastPort_ = port;
@@ -853,6 +922,8 @@ void DeviceService::connectEip(const QString& host, quint16 port,
 void DeviceService::connectSecs(const QString& host, quint16 port,
                                 const QJsonObject& options)
 {
+    if (engineProxyMode_)
+        return;
     mode_ = ConnectionMode::Secs;
     lastHost_ = host;
     lastPort_ = port;
@@ -960,6 +1031,11 @@ void DeviceService::probeSendTerminalMessage(const QString& text)
 
 void DeviceService::disconnectDevice()
 {
+    if (engineProxyMode_) {
+        if (engineProxy_ != nullptr)
+            engineProxy_->disconnectLink(engineKey_);
+        return;
+    }
     // 手动断开：禁止自动重连，并让已排队的重连定时器失效。
     manualDisconnect_ = true;
     reconnectPending_ = false;
@@ -1238,6 +1314,10 @@ bool DeviceService::sendCommand(test::DeviceCommand command, int channel, int va
                                 int timeoutMs, quint8& status, const QString& linkId)
 {
     Q_UNUSED(linkId) // 每个 DeviceService 只负责一条链路，路由由 DeviceManager 完成
+    if (engineProxyMode_)
+        return engineProxy_ != nullptr
+            && engineProxy_->sendCommand(engineKey_, command, channel, value,
+                                         timeoutMs, status);
     if (!connected_)
         return false;
 
@@ -1527,6 +1607,11 @@ bool DeviceService::queryText(const QString& cmd, int timeoutMs,
                               const QString& linkId)
 {
     Q_UNUSED(linkId) // 每个 DeviceService 只负责一条链路，路由由 DeviceManager 完成
+    if (engineProxyMode_) {
+        if (engineProxy_ == nullptr)
+            return false;
+        return engineProxy_->queryText(engineKey_, cmd, timeoutMs, value, errorMessage);
+    }
     auto fail = [errorMessage](const QString& reason) {
         if (errorMessage)
             *errorMessage = reason;
@@ -1744,6 +1829,10 @@ std::vector<std::int16_t> DeviceService::sampleWindow(int channel, int windowMs,
                                                      const QString& linkId)
 {
     Q_UNUSED(linkId) // 路由由 DeviceManager 完成，本对象只对应一条链路
+    if (engineProxyMode_)
+        return engineProxy_ != nullptr
+            ? engineProxy_->sampleWindow(engineKey_, channel, windowMs)
+            : std::vector<std::int16_t>{};
     if (channel < 0 || channel >= config_.channelCount)
         return {};
     if (!connected_)
@@ -1795,6 +1884,9 @@ std::vector<std::int16_t> DeviceService::sampleWindow(int channel, int windowMs,
 // =============================================================================
 quint64 DeviceService::requestSampleWindow(int channel, int windowMs)
 {
+    if (engineProxyMode_)
+        return engineProxy_ != nullptr
+            ? engineProxy_->requestSampleWindow(engineKey_, channel, windowMs) : 0;
     if (channel < 0 || channel >= config_.channelCount)
         return 0;
     if (!connected_ || !thread_->isRunning() || ingest_ == nullptr)
@@ -1811,6 +1903,11 @@ void DeviceService::cancelSampleWindow(quint64 captureId)
 {
     if (captureId == 0)
         return;
+    if (engineProxyMode_) {
+        if (engineProxy_ != nullptr)
+            engineProxy_->cancelSampleWindow(captureId);
+        return;
+    }
     canceledCaptures_.insert(captureId);
     if (ingest_ != nullptr) {
         QMetaObject::invokeMethod(ingest_, [worker = ingest_, captureId] {
@@ -1926,6 +2023,9 @@ void DeviceService::onStatsSnapshot(const aegis::service::DeviceStats& stats)
 
 DeviceStats DeviceService::stats() const
 {
+    if (engineProxyMode_)
+        return engineProxy_ != nullptr ? engineProxy_->linkStats(engineKey_)
+                                       : DeviceStats{};
     std::lock_guard<std::mutex> lock(statsMutex_);
     return statsCache_;
 }
@@ -1959,6 +2059,8 @@ void DeviceService::onScpiQueryCompleted(quint16 transaction, bool ok, const QSt
 int DeviceService::sampleRateHz(const QString& linkId) const
 {
     Q_UNUSED(linkId)
+    if (engineProxyMode_)
+        return engineProxy_ != nullptr ? engineProxy_->sampleRateHz(engineKey_) : 0;
     switch (mode_.load()) {
     case ConnectionMode::ModbusTcp:
         return 50; // 20ms 轮询
@@ -1995,6 +2097,11 @@ test::MotionOutcome DeviceService::runMotion(const test::MotionSpec& spec,
 {
     Q_UNUSED(linkId) // 运动走本服务自己的控制通道，不跨链路路由
     test::MotionOutcome outcome;
+
+    if (engineProxyMode_) {
+        outcome.error = QStringLiteral("v2 引擎暂不提供流式运动控制，请切换 AEGIS_ENGINE=legacy");
+        return outcome;
+    }
 
     if (mode_.load() != ConnectionMode::CustomProtocol) {
         outcome.error = QStringLiteral("运动控制仅支持自定义帧协议链路");
@@ -2061,6 +2168,8 @@ test::MotionOutcome DeviceService::runMotion(const test::MotionSpec& spec,
 void DeviceService::abortMotion(const QString& linkId)
 {
     Q_UNUSED(linkId)
+    if (engineProxyMode_)
+        return;
     if (motion_ != nullptr)
         motion_->stopMotion();
 }
@@ -2068,6 +2177,8 @@ void DeviceService::abortMotion(const QString& linkId)
 // 链路健康：入站时间由收包 worker 写入原子变量，界面线程直接读取。
 qint64 DeviceService::lastInboundAgeMs() const
 {
+    if (engineProxyMode_)
+        return engineProxy_ != nullptr ? engineProxy_->lastInboundAgeMs(engineKey_) : -1;
     const qint64 lastInbound = lastInboundMs_.load(std::memory_order_relaxed);
     if (lastInbound <= 0)
         return -1;

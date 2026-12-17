@@ -1,4 +1,4 @@
-# =============================================================================
+﻿# =============================================================================
 # sim10_connect_test.ps1 —— 启动 10 台模拟仪表并做一次连接测试
 #
 # 用法（在任意目录执行）：
@@ -27,6 +27,29 @@ if ([string]::IsNullOrWhiteSpace($BuildDir)) {
             break
         }
     }
+}
+if ([string]::IsNullOrWhiteSpace($BuildDir)) {
+    Write-Error "未找到 aegis_sim.exe，请先执行 scripts\build.bat"
+    exit 2
+}
+
+# ---- 运行时 PATH：从 CMakeCache 推导 Qt / MinGW bin，避免找不到 DLL ----
+$buildRootDir = Split-Path -Parent $BuildDir
+$cache = Join-Path $buildRootDir 'CMakeCache.txt'
+if (Test-Path $cache) {
+    $qtLine = Select-String -Path $cache -Pattern '^Qt6_DIR:PATH=(.+)$' -ErrorAction SilentlyContinue
+    if ($qtLine) {
+        $qtBin = Join-Path (Split-Path (Split-Path (Split-Path $qtLine.Matches[0].Groups[1].Value -Parent) -Parent) -Parent) 'bin'
+        if (Test-Path $qtBin) { $env:PATH = "$qtBin;$env:PATH" }
+    }
+    $compilerLine = Select-String -Path $cache -Pattern '^CMAKE_CXX_COMPILER:FILEPATH=(.+)$' -ErrorAction SilentlyContinue
+    if ($compilerLine) {
+        $compilerBin = Split-Path -Parent $compilerLine.Matches[0].Groups[1].Value
+        if (Test-Path $compilerBin) { $env:PATH = "$compilerBin;$env:PATH" }
+    }
+}
+foreach ($fallback in @('C:\Qt\Tools\mingw1510_64\bin', 'C:\Qt\Tools\mingw1310_64\bin', 'D:\Qt\Tools\mingw1310_64\bin')) {
+    if (Test-Path $fallback) { $env:PATH = "$fallback;$env:PATH" }
 }
 
 $simExe = Join-Path $BuildDir 'aegis_sim.exe'
@@ -67,6 +90,10 @@ foreach ($device in $devices) {
         '--modbus-port', '0',
         '--opcua-port', '0',
         '--scpi-port', '0',
+        '--mqtt-port', '0',
+        '--eip-port', '0',
+        '--hsms-port', '0',
+        '--fleet-count', '0',
         '--config', $simConfig
     )
     $processes += Start-Process -FilePath $simExe -ArgumentList $arguments `

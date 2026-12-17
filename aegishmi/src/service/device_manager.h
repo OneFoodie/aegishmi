@@ -19,10 +19,17 @@ class QFileSystemWatcher;
 namespace aegis::test {
 class ITestDevice;
 }
+namespace aegis::engine {
+class EngineFacade;
+}
+namespace aegis::storage {
+class SummaryWriter;
+}
 
 namespace aegis::service {
 
 class DeviceService;
+class AlarmMonitor;
 
 // =============================================================================
 // LinkSpec —— 设备的一条链路（EQ-06 多链路）
@@ -135,6 +142,13 @@ public:
     // 当前清单路径（文件或目录）；未加载成功时为空。
     QString fleetPath() const { return fleetPath_; }
 
+    // v2 引擎模式（AEGIS_ENGINE=v2）与门面访问。
+    bool isV2() const { return engine_ != nullptr; }
+    engine::EngineFacade* engine() const { return engine_; }
+    void attachEngineSinks(storage::SummaryWriter* summaryWriter,
+                           AlarmMonitor* alarmMonitor, const QString& dbPath);
+    void shelveAlarm(const QString& deviceId, int channel, int minutes);
+
     // 按默认顺序查找 fleet 配置：
     //   AEGIS_FLEET_CONFIG → exe/configs/devices/fleet.d → 源码目录，最后回落到 fleet.json。
     static QString defaultFleetPath();
@@ -194,6 +208,8 @@ private:
     struct LinkEntry {
         LinkSpec spec;
         DeviceService* service = nullptr;
+        bool engineLink = false;
+        quint32 engineKey = 0;
     };
     struct Entry {
         DeviceSpec spec;
@@ -215,13 +231,21 @@ private:
     static const LinkEntry* findLink(const Entry* entry, const QString& linkId);
     static LinkEntry* findLinkById(Entry* entry, const QString& linkId);
     static void applySpec(DeviceService* service, const LinkSpec& spec);
+    void applyLink(Entry& entry, LinkEntry& link);
     static core::DeviceConfig loadDeviceConfig(const QString& path);
     static bool sameLink(const LinkSpec& a, const LinkSpec& b);
+    void onEngineConnectionChanged(quint32 key, bool connected, const QString& detail);
+    void onEngineSampleWindowReady(const QString& deviceId, const QString& linkId,
+                                   quint64 captureId, int channel,
+                                   const QVector<qint16>& samples);
+    void onEngineSampleWindowFailed(const QString& deviceId, const QString& linkId,
+                                    quint64 captureId, const QString& reason);
 
     // 清单读取与热加载。
     bool readFleet(const QString& path, QVector<FleetDevice>* devices, QString* error) const;
     LinkEntry makeLinkEntry(const QString& deviceId, const LinkSpec& spec,
-                            const core::DeviceConfig& config);
+                            const core::DeviceConfig& config,
+                            const QString& deviceName = QString());
     void removeEntry(Entry& entry);
     void applyDeviceUpdate(Entry* entry, const DeviceSpec& spec);
     void watchFleet(const QString& path);
@@ -240,6 +264,8 @@ private:
     static QString connectKey(const QString& id, const QString& linkId);
 
     QVector<Entry> entries_;
+    engine::EngineFacade* engine_ = nullptr;
+    QHash<quint32, QPair<QString, QString>> engineLinkPaths_;
 
     QTimer* connectTimer_ = nullptr;   // 错峰补位定时器（单次触发）
     QVector<ConnectJob> connectQueue_;

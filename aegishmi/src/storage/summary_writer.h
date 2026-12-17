@@ -40,6 +40,8 @@ public:
 
     // 入队一秒的摘要；deviceId 来自 fleet 配置。
     void enqueue(const QString& deviceId, const aegis::service::DeviceSummary& summary);
+    // 批量入队多台设备摘要（引擎聚合线程调用，减少跨线程事件）。
+    void enqueueBatch(const QVector<QPair<QString, aegis::service::DeviceSummary>>& batch);
 
 signals:
     // 一次批量提交完成（行数），便于统计/日志。

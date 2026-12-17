@@ -24,6 +24,7 @@ class QComboBox;
 class QCheckBox;
 class QDoubleSpinBox;
 class QListWidget;
+class QListView;
 class QProgressDialog;
 class QTableWidget;
 class QTabWidget;
@@ -46,8 +47,13 @@ class SystemRepository;
 class TestRepository;
 }
 
+namespace aegis::engine {
+struct TelemetrySnapshot;
+}
+
 namespace aegis::ui {
 
+class DeviceListModel; // 虚拟化设备列表模型
 class WaveformView; // 自绘波形控件（见 waveform_view.h）
 class TestPage;     // 自动测试页（见 test_page.h）
 class HistoryPage;  // 历史记录页（见 history_page.h）
@@ -84,6 +90,9 @@ public:
                         QWidget* parent = nullptr);
     ~MainWindow() override;
 
+    // 压测/演示用：启动后直接切换到指定页签（1 = 监控页）。
+    void showPage(int index);
+
 private slots:
     void toggleConnection();                                        // 连接/断开当前设备
     void onTick();                                                  // 定时刷新界面
@@ -113,6 +122,9 @@ private:
     void refreshHeader();                  // 刷新顶部状态条与报警横幅
     void refreshFaceplate();               // 刷新设备 Faceplate（名称/地址/状态）
     void appendLog(const QString& message); // 追加带时间戳的日志
+    void flushPendingLogs();               // 批量把缓冲日志追加到界面
+    void scheduleAlarmUiRefresh();         // 合并短时间内的报警界面刷新
+    void locateDeviceFromAlarm(const QString& deviceId); // 报警行关联并定位设备
     void showQuickStart();                 // 打开"快速上手"说明
     void retranslateUi();                   // 语言切换后重设主框架文案（SY-06）
     void updateStatsLabel();                // 刷新统计文本（每秒一次）
@@ -125,6 +137,7 @@ private:
     bool anyLinkConnected(const QString& id) const;           // 是否有任一条链路已连接
     void applyRolePermissions();           // 按当前用户角色启用/禁用操作
     void updateAlarmTab();                 // 报警页签标题显示未恢复数量
+    void onEngineSnapshot(const engine::TelemetrySnapshot& snapshot); // v2 聚合快照
     service::DeviceService* currentDevice() const;           // 当前设备的主链路服务对象
     service::DeviceService* currentLink() const;             // 当前选中链路服务对象
     void applyChannelLimits(service::DeviceService* device); // 波形叠加通道阈值
@@ -197,7 +210,11 @@ private:
     QLabel* linkLabel_ = nullptr;         // "链路"标题（随语言切换）
     QPushButton* switchUserButton_ = nullptr; // 切换用户
     QPushButton* helpButton_ = nullptr;       // 快速上手（首次启动也会自动弹出）
-    QListWidget* deviceList_ = nullptr;  // 设备列表（多设备并发）
+    QListView* deviceListView_ = nullptr;    // 设备虚拟列表（QListView + Model）
+    DeviceListModel* deviceModel_ = nullptr; // 设备列表模型（O(1) 索引更新）
+    int snapshotTotal_ = 0;                  // v2 快照聚合计数
+    int snapshotOnline_ = 0;
+    int snapshotWithData_ = 0;
     QPushButton* discoverButton_ = nullptr; // 发现设备（扫描网段/串口并加入清单）
     QComboBox* linkCombo_ = nullptr;     // 链路选择（EQ-06 多链路）
     QComboBox* languageCombo_ = nullptr; // 界面语言（SY-06）
@@ -244,6 +261,9 @@ private:
 
     // ---- 刷新与统计 ----
     QTimer* uiTimer_ = nullptr;
+    QTimer* alarmUiTimer_ = nullptr; // 报警界面合并刷新（300ms）
+    QTimer* logFlushTimer_ = nullptr; // 运行日志批量刷新（120ms）
+    QStringList pendingLogs_;         // 待追加到界面日志区的缓冲
     std::uint64_t pointsLastSecond_ = 0; // 上一秒的采样点计数
     std::uint64_t pointsAdded_ = 0;      // 累计收到的采样点数
 

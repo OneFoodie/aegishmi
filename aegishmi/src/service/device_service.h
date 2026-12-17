@@ -42,6 +42,10 @@ namespace aegis::control {
 class MotionController; // 实时闭环运动控制门面（懒创建，仅自定义帧协议）
 }
 
+namespace aegis::engine {
+class EngineFacade; // v2 引擎门面（代理模式使用）
+}
+
 namespace aegis::service {
 
 // 通信协议类型：自定义帧协议 / Modbus TCP / Modbus RTU / OPC UA / SCPI 仪器 /
@@ -80,8 +84,17 @@ public:
     // 传入 IoThreadPool 借出的线程时共享该线程，析构只释放引用、不退出事件循环。
     explicit DeviceService(QObject* parent = nullptr,
                            const core::DeviceConfig& config = core::DeviceConfig::loadActive(),
-                           QThread* ioThread = nullptr);
+                           QThread* ioThread = nullptr, bool engineProxy = false);
     ~DeviceService() override;
+
+    // v2 引擎代理模式：不创建线程/客户端/worker，仅把接口转发给 EngineFacade。
+    bool isEngineProxy() const { return engineProxyMode_; }
+    void bindEngineProxy(engine::EngineFacade* engine, quint32 key);
+    quint32 engineKey() const { return engineKey_; }
+    void deliverConnectedChanged(bool connected, const QString& detail);
+    void deliverSampleWindowReady(quint64 captureId, int channel,
+                                  const QVector<qint16>& samples);
+    void deliverSampleWindowFailed(quint64 captureId, const QString& reason);
 
     // 发起 TCP 连接（异步，结果通过 connectedChanged 信号通知）。
     void connectTcp(const QString& host, quint16 port);
@@ -131,7 +144,7 @@ public:
     void setHeartbeatTiming(int intervalMs, int timeoutMs);
 
     // 当前是否处于连接状态。
-    bool isConnected() const { return connected_.load(); }
+    bool isConnected() const;
 
     // 通道/采样率配置（界面用它显示通道名，测试引擎用它校验通道号）。
     const core::DeviceConfig& config() const { return config_; }
@@ -141,7 +154,7 @@ public:
     // 后台链路只要没人访问就只算摘要，不分配缓冲。
     // 线程约定：只能在主线程调用（界面定时器/测试主线程）。
     core::ChunkRingBuffer* ring();
-    bool hasRing() const { return ring_ != nullptr; }
+    bool hasRing() const;
 
     // 统计快照（由收包 worker 每秒推送，这里返回值副本，可跨线程安全读取）。
     DeviceStats stats() const;
@@ -183,7 +196,7 @@ public:
     // 链路健康（界面面板使用）：最近一次入站距今毫秒，从未收到返回 -1。
     qint64 lastInboundAgeMs() const;
     // 当前重连尝试次数（0 表示未在重连）。
-    int reconnectAttempts() const { return reconnectAttempt_; }
+    int reconnectAttempts() const;
 
 signals:
     // 连接状态变化；detail 是给界面显示的文本（"已连接"/"未连接"）。
@@ -259,6 +272,11 @@ private:
     void sendHeartbeat();
 
     core::DeviceConfig config_; // 通道数/采样率/通道名
+
+    // ---- v2 引擎代理模式 ----
+    bool engineProxyMode_ = false;
+    engine::EngineFacade* engineProxy_ = nullptr;
+    quint32 engineKey_ = 0;
 
     QThread* thread_ = nullptr;                         // 通信线程（自建独占 / 线程池借用）
     bool borrowedThread_ = false;                       // true：来自 IoThreadPool，析构只释放引用

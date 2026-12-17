@@ -2,6 +2,8 @@
 
 #include "security/auth_service.h"   // 当前用户与审计
 #include "core/fleet_layout.h"       // 模拟器虚拟设备端口→协议映射
+#include "engine/engine_facade.h"    // v2 引擎快照
+#include "engine/telemetry_snapshot.h"
 #include "service/alarm_monitor.h"   // 阈值报警
 #include "service/device_manager.h"  // 多设备管理
 #include "service/device_service.h"  // DeviceStats / ChunkRingBuffer 的完整定义
@@ -13,6 +15,7 @@
 #include "ui/alarm_page.h"           // 报警页
 #include "ui/audit_page.h"           // 审计页
 #include "ui/dashboard_page.h"       // 生产看板
+#include "ui/device_list_model.h"    // 虚拟化设备列表模型
 #include "ui/help_dialog.h"           // 快速上手指南
 #include "ui/history_page.h"         // 历史记录页
 #include "ui/login_dialog.h"         // 切换用户
@@ -53,6 +56,8 @@
 #include <QJsonParseError>
 #include <QLabel>
 #include <QLineEdit>
+#include <QItemSelectionModel>
+#include <QListView>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QNetworkInterface>
@@ -214,16 +219,28 @@ MainWindow::MainWindow(security::AuthService* auth,
     //      必须无父对象创建，否则 moveToThread 失败、写操作会落回 UI 线程并导致退出死锁。
     summaryWriter_ = new storage::SummaryWriter();
     summaryWriter_->start(dbPath);
-    connect(manager_, &service::DeviceManager::deviceSummaryReady,
-            this, [this](const QString& id, const service::DeviceSummary& summary) {
-                if (summaryWriter_ != nullptr)
-                    summaryWriter_->enqueue(id, summary);
-            });
 
-    // 2.2) 阈值报警：消费同一份秒级摘要，按回差判定高/低报警并落库。
+    // 2.2) 阈值报警：legacy 消费秒级摘要；v2 由引擎聚合线程判定后回调计数。
     alarmMonitor_ = new service::AlarmMonitor(manager_, systemRepository_, this);
-    connect(manager_, &service::DeviceManager::deviceSummaryReady,
-            alarmMonitor_, &service::AlarmMonitor::onSummary);
+    if (manager_->isV2()) {
+        manager_->attachEngineSinks(summaryWriter_, alarmMonitor_, dbPath);
+        connect(alarmMonitor_, &service::AlarmMonitor::shelved, this,
+                [this](const QString& deviceId, int channel, int minutes) {
+                    manager_->shelveAlarm(deviceId, channel, minutes);
+                });
+        if (engine::EngineFacade* engine = manager_->engine()) {
+            connect(engine, &engine::EngineFacade::snapshotReady, this,
+                    &MainWindow::onEngineSnapshot);
+        }
+    } else {
+        connect(manager_, &service::DeviceManager::deviceSummaryReady,
+                this, [this](const QString& id, const service::DeviceSummary& summary) {
+                    if (summaryWriter_ != nullptr)
+                        summaryWriter_->enqueue(id, summary);
+                });
+        connect(manager_, &service::DeviceManager::deviceSummaryReady,
+                alarmMonitor_, &service::AlarmMonitor::onSummary);
+    }
 
     // 2.3) MES 上传：测试落库后把 JSON 写入本地 outbox，异步上传/重试。
     mesUploader_ = new service::MesUploader(repository_, stationConfig_, systemRepository_, this);
@@ -304,9 +321,8 @@ MainWindow::MainWindow(security::AuthService* auth,
                               .arg(alarm.unit)
                               .arg(alarm.threshold, 0, 'f', 1)
                               .arg(alarm.unit));
-                if (alarmPage_ != nullptr)
-                    alarmPage_->refresh();
-                updateAlarmTab();
+                // 高频报警只做轻量状态更新，界面刷新合并到 300ms 定时器。
+                scheduleAlarmUiRefresh();
             });
     connect(alarmMonitor_, &service::AlarmMonitor::alarmCleared,
             this, [this](int, const QString& deviceId) {
@@ -317,9 +333,7 @@ MainWindow::MainWindow(security::AuthService* auth,
                 }
                 updateDeviceItem(deviceId);
                 appendLog(QStringLiteral("[报警] %1 已恢复").arg(manager_->spec(deviceId).name));
-                if (alarmPage_ != nullptr)
-                    alarmPage_->refresh();
-                updateAlarmTab();
+                scheduleAlarmUiRefresh();
             });
 
     // 5) 界面刷新定时器：50ms ≈ 20fps。固定刷新率避免"数据一到就重绘"导致的 CPU 抖动。
@@ -365,8 +379,15 @@ MainWindow::MainWindow(security::AuthService* auth,
     QTimer::singleShot(300, this, [this] { manager_->connectAll(); });
 }
 
+void MainWindow::showPage(int index)
+{
+    if (tabs_ != nullptr && index >= 0 && index < tabs_->count())
+        tabs_->setCurrentIndex(index);
+}
+
 MainWindow::~MainWindow()
 {
+    flushPendingLogs();
     // 先停上传器（中止在途请求），避免它继续访问即将销毁的仓储。
     if (mesUploader_ != nullptr) {
         mesUploader_->stop();
@@ -378,6 +399,8 @@ MainWindow::~MainWindow()
         manager_->disconnect(this);
         if (alarmMonitor_ != nullptr)
             manager_->disconnect(alarmMonitor_);
+        if (engine::EngineFacade* engine = manager_->engine())
+            engine->shutdown();
     }
     // 刷完剩余摘要并退出写线程；该对象没有父对象，需要手动释放。
     if (summaryWriter_ != nullptr) {
@@ -433,6 +456,8 @@ void MainWindow::buildUi()
 
     // 报警页：阈值报警列表与确认（观察员只读）。
     alarmPage_ = new AlarmPage(systemRepository_, auth_, alarmMonitor_, this);
+    connect(alarmPage_, &AlarmPage::deviceRequested,
+            this, &MainWindow::locateDeviceFromAlarm);
     alarmTabIndex_ = tabs_->addTab(alarmPage_, tr("报警"));
 
     // 审计页：仅管理员可见（applyRolePermissions 里控制显示）。
@@ -663,10 +688,19 @@ void MainWindow::syncNavigation()
     const int current = tabs_->currentIndex();
     for (int i = 0; i < navButtons_.size() && i < tabs_->count(); ++i) {
         QPushButton* button = navButtons_.at(i);
-        button->setText(tabs_->tabText(i));
-        button->setToolTip(tabs_->tabToolTip(i));
-        button->setVisible(tabs_->isTabVisible(i));
-        button->setChecked(i == current);
+        const QString text = tabs_->tabText(i);
+        const QString tip = tabs_->tabToolTip(i);
+        const bool visible = tabs_->isTabVisible(i);
+        const bool checked = i == current;
+        // 仅在状态变化时更新，避免报警高峰反复触发按钮重排/重绘。
+        if (button->text() != text)
+            button->setText(text);
+        if (button->toolTip() != tip)
+            button->setToolTip(tip);
+        if (button->isHidden() == visible)
+            button->setVisible(visible);
+        if (button->isChecked() != checked)
+            button->setChecked(checked);
     }
 }
 
@@ -784,13 +818,20 @@ void MainWindow::refreshHeader()
     int total = 0;
     int online = 0;
     int withData = 0;
-    const QVector<service::LinkHealth> health = manager_->linkHealth();
-    for (const service::LinkHealth& item : health) {
-        ++total;
-        if (item.connected)
-            ++online;
-        if (item.frames > 0)
-            ++withData;
+    if (manager_->isV2()) {
+        // v2：直接使用 200ms 聚合快照计数，避免每秒遍历 1000 条链路。
+        total = snapshotTotal_;
+        online = snapshotOnline_;
+        withData = snapshotWithData_;
+    } else {
+        const QVector<service::LinkHealth> health = manager_->linkHealth();
+        for (const service::LinkHealth& item : health) {
+            ++total;
+            if (item.connected)
+                ++online;
+            if (item.frames > 0)
+                ++withData;
+        }
     }
 
     if (onlineChip_ != nullptr) {
@@ -832,6 +873,29 @@ void MainWindow::refreshHeader()
     }
 
     refreshFaceplate();
+}
+
+// v2 引擎 200ms 聚合快照：仅在聚合计数变化时更新顶部在线数。
+void MainWindow::onEngineSnapshot(const engine::TelemetrySnapshot& snapshot)
+{
+    const bool changed = snapshot.totalLinks != snapshotTotal_
+        || snapshot.onlineLinks != snapshotOnline_
+        || snapshot.withDataLinks != snapshotWithData_;
+    snapshotTotal_ = snapshot.totalLinks;
+    snapshotOnline_ = snapshot.onlineLinks;
+    snapshotWithData_ = snapshot.withDataLinks;
+    if (!changed || onlineChip_ == nullptr)
+        return;
+    onlineChip_->setText(QStringLiteral("链路 %1/%2 在线 · 有数据 %3")
+                             .arg(snapshotOnline_)
+                             .arg(snapshotTotal_)
+                             .arg(snapshotWithData_));
+    setStatusTone(onlineChip_,
+                  snapshotTotal_ > 0 && snapshotOnline_ == snapshotTotal_
+                          && snapshotWithData_ == snapshotTotal_
+                      ? StatusTone::Ok
+                  : snapshotOnline_ > 0 ? StatusTone::Warn
+                                        : StatusTone::Neutral);
 }
 
 // 设备 Faceplate：波形上方的身份卡片（名称/地址/链路/状态）。
@@ -946,16 +1010,22 @@ QWidget* MainWindow::createMonitorPage()
     deviceHeaderRow->addWidget(discoverButton_);
     left->addLayout(deviceHeaderRow);
     connect(discoverButton_, &QPushButton::clicked, this, &MainWindow::discoverDevices);
-    deviceList_ = new QListWidget();
-    deviceList_->setMinimumHeight(96);
-    deviceList_->setMaximumHeight(120);
-    deviceList_->setToolTip(QStringLiteral(
+    deviceModel_ = new DeviceListModel(this);
+    deviceListView_ = new QListView();
+    deviceListView_->setModel(deviceModel_);
+    deviceListView_->setUniformItemSizes(true);
+    deviceListView_->setSelectionMode(QAbstractItemView::SingleSelection);
+    deviceListView_->setMinimumHeight(96);
+    deviceListView_->setMaximumHeight(120);
+    deviceListView_->setToolTip(QStringLiteral(
         "● 在线　○ 离线　⚠ 有未恢复报警\n点击设备查看其波形、统计与链路"));
-    left->addWidget(deviceList_);
+    left->addWidget(deviceListView_);
     left->addWidget(makeHint(QStringLiteral(
         "标记说明：● 在线　○ 离线　⚠ 有报警。点击选择要查看/测试的设备。")));
-    connect(deviceList_, &QListWidget::currentRowChanged,
-            this, &MainWindow::onDeviceSelected);
+    connect(deviceListView_->selectionModel(), &QItemSelectionModel::currentRowChanged,
+            this, [this](const QModelIndex& current, const QModelIndex&) {
+                onDeviceSelected(current.row());
+            });
     left->addSpacing(6);
 
     // ---- 链路选择（EQ-06 多链路）：单链路设备只有一项 ----
@@ -1383,53 +1453,43 @@ bool MainWindow::anyLinkConnected(const QString& id) const
 // 按 fleet 配置重建左侧设备列表；默认选中第一台。
 void MainWindow::refreshDeviceList()
 {
-    if (deviceList_ == nullptr)
+    if (deviceListView_ == nullptr || deviceModel_ == nullptr)
         return;
 
-    {
-        QSignalBlocker blocker(deviceList_);
-        deviceList_->clear();
-        for (const QString& id : manager_->ids()) {
-            const service::DeviceSpec spec = manager_->spec(id);
-            auto* item = new QListWidgetItem(QStringLiteral("○ %1").arg(spec.name));
-            item->setData(Qt::UserRole, id);
-            item->setToolTip(QStringLiteral("%1  %2:%3")
-                                 .arg(spec.protocol, spec.host)
-                                 .arg(spec.port));
-            deviceList_->addItem(item);
-        }
+    const QStringList ids = manager_->ids();
+    QStringList names;
+    QStringList tooltips;
+    names.reserve(ids.size());
+    tooltips.reserve(ids.size());
+    for (const QString& id : ids) {
+        const service::DeviceSpec spec = manager_->spec(id);
+        names.append(spec.name);
+        tooltips.append(QStringLiteral("%1  %2:%3")
+                            .arg(spec.protocol, spec.host)
+                            .arg(spec.port));
     }
+    {
+        QSignalBlocker blocker(deviceModel_);
+        deviceModel_->resetRows(ids, names, tooltips);
+    }
+    // 先给每台设备填入当前连接/报警状态。
+    for (const QString& id : ids)
+        deviceModel_->setDeviceState(id, anyLinkConnected(id), alarmCounts_.value(id, 0) > 0);
 
-    if (deviceList_->count() > 0)
-        deviceList_->setCurrentRow(0);
-
-    // setCurrentRow 可能因为"行号未变化"不发信号，这里显式触发一次。
-    onDeviceSelected(deviceList_->currentRow());
+    if (deviceModel_->count() > 0) {
+        const QModelIndex first = deviceModel_->index(0, 0);
+        deviceListView_->setCurrentIndex(first);
+        deviceListView_->scrollTo(first);
+    }
+    onDeviceSelected(deviceModel_->rowForId(deviceListView_->currentIndex().data(
+        DeviceListModel::DeviceIdRole).toString()));
 }
 
 void MainWindow::updateDeviceItem(const QString& id)
 {
-    if (deviceList_ == nullptr)
+    if (deviceModel_ == nullptr)
         return;
-
-    for (int i = 0; i < deviceList_->count(); ++i) {
-        QListWidgetItem* item = deviceList_->item(i);
-        if (item->data(Qt::UserRole).toString() != id)
-            continue;
-
-        const QString name = manager_->spec(id).name;
-        const bool connected = anyLinkConnected(id);
-        const bool alarmed = alarmCounts_.value(id, 0) > 0;
-        item->setText(QStringLiteral("%1 %2%3")
-                          .arg(connected ? QStringLiteral("●") : QStringLiteral("○"),
-                               name,
-                               alarmed ? QStringLiteral(" ⚠") : QString()));
-        // 有未恢复报警时用橙色，优先于连接状态色。
-        item->setForeground(alarmed ? QColor(0xE6, 0x7E, 0x22)
-                                    : connected ? QColor(0x27, 0xAE, 0x60)
-                                                : QColor(0x60, 0x60, 0x60));
-        return;
-    }
+    deviceModel_->setDeviceState(id, anyLinkConnected(id), alarmCounts_.value(id, 0) > 0);
 }
 
 // 设备 -> 链路下拉：显示 id 与主/辅角色，默认选主链路。
@@ -1499,7 +1559,7 @@ void MainWindow::applySpecToControls(const QString& id)
 
 void MainWindow::onDeviceSelected(int row)
 {
-    if (deviceList_ == nullptr || row < 0 || row >= deviceList_->count())
+    if (deviceModel_ == nullptr || row < 0 || row >= deviceModel_->count())
         return;
 
     // 测试执行期间禁止切换设备，避免命令/采集落到一半换目标。
@@ -1508,7 +1568,7 @@ void MainWindow::onDeviceSelected(int row)
         return;
     }
 
-    const QString id = deviceList_->item(row)->data(Qt::UserRole).toString();
+    const QString id = deviceModel_->deviceIdAt(row);
     if (id.isEmpty())
         return;
     if (id == currentDeviceId_) {
@@ -1567,8 +1627,8 @@ void MainWindow::onDeviceSelected(int row)
 
 void MainWindow::onTestRunningChanged(bool running)
 {
-    if (deviceList_ != nullptr)
-        deviceList_->setEnabled(!running);
+    if (deviceListView_ != nullptr)
+        deviceListView_->setEnabled(!running);
     if (dashboardPage_ != nullptr)
         dashboardPage_->setOrderSelectionEnabled(!running);
     if (running)
@@ -1636,9 +1696,10 @@ void MainWindow::updateAlarmTab()
         return;
 
     const int count = alarmMonitor_ != nullptr ? alarmMonitor_->openCount() : 0;
-    tabs_->setTabText(alarmTabIndex_, count > 0
-                                          ? QStringLiteral("报警 (%1)").arg(count)
-                                          : QStringLiteral("报警"));
+    const QString text = count > 0 ? QStringLiteral("报警 (%1)").arg(count)
+                                   : QStringLiteral("报警");
+    if (tabs_->tabText(alarmTabIndex_) != text)
+        tabs_->setTabText(alarmTabIndex_, text);
     syncNavigation();
     refreshHeader();
 }
@@ -2262,43 +2323,49 @@ void MainWindow::onTick()
     if (device == nullptr)
         return;
 
-    // 消费当前可读的所有数据块。每块只做一次"按像素桶聚合"，不逐点重绘。
+    // 只有监控页可见且当前链路在线时才消费波形，切到别页后停止拉取/重绘。
+    const bool monitorVisible = tabs_ == nullptr
+        || tabs_->currentWidget() == tabs_->widget(TabMonitor);
+    const bool consumeWaveform = monitorVisible && device->isConnected();
     bool appended = false;
-    device->ring()->consume([this, device, &appended](const core::ChunkView& chunk) {
-        waveform_->appendChunk(chunk.startSec, chunk.samples, chunk.pointCount,
-                               chunk.channelCount, device->sampleRateHz());
-        pointsAdded_ += static_cast<std::uint64_t>(chunk.pointCount);
-        appended = true;
+    if (consumeWaveform && device->ring() != nullptr) {
+        // 消费当前可读的所有数据块。每块只做一次"按像素桶聚合"，不逐点重绘。
+        device->ring()->consume([this, device, &appended](const core::ChunkView& chunk) {
+            waveform_->appendChunk(chunk.startSec, chunk.samples, chunk.pointCount,
+                                   chunk.channelCount, device->sampleRateHz());
+            pointsAdded_ += static_cast<std::uint64_t>(chunk.pointCount);
+            appended = true;
 
-        // 原始波形捕获：把消费到的块原样累积，供导出 CSV（不额外占用通信线程）。
-        if (captureActive_) {
-            const int rate = std::max(1, device->sampleRateHz());
-            captureChannelCount_ = chunk.channelCount;
-            captureTimes_.reserve(captureTimes_.size()
-                                  + static_cast<std::size_t>(chunk.pointCount));
-            for (int i = 0; i < chunk.pointCount; ++i) {
-                captureTimes_.push_back(chunk.startSec
-                                        + static_cast<double>(i) / rate);
-                const std::int16_t* point =
-                    chunk.samples + static_cast<std::size_t>(i) * chunk.channelCount;
-                captureValues_.insert(captureValues_.end(), point,
-                                      point + chunk.channelCount);
-            }
+            // 原始波形捕获：把消费到的块原样累积，供导出 CSV（不额外占用通信线程）。
+            if (captureActive_) {
+                const int rate = std::max(1, device->sampleRateHz());
+                captureChannelCount_ = chunk.channelCount;
+                captureTimes_.reserve(captureTimes_.size()
+                                      + static_cast<std::size_t>(chunk.pointCount));
+                for (int i = 0; i < chunk.pointCount; ++i) {
+                    captureTimes_.push_back(chunk.startSec
+                                            + static_cast<double>(i) / rate);
+                    const std::int16_t* point =
+                        chunk.samples + static_cast<std::size_t>(i) * chunk.channelCount;
+                    captureValues_.insert(captureValues_.end(), point,
+                                          point + chunk.channelCount);
+                }
 
-            const qint64 maxPoints = static_cast<qint64>(rate) * 20; // 最多 20 秒
-            if (static_cast<qint64>(captureTimes_.size()) >= maxPoints) {
-                captureActive_ = false;
-                captureReady_ = true;
-                captureButton_->setText(QStringLiteral("保存波形…"));
-                captureLabel_->setText(QStringLiteral("已捕获 20 秒，点击保存"));
-            } else {
-                captureLabel_->setText(
-                    QStringLiteral("捕获中：%1 点（约 %2 秒）")
-                        .arg(captureTimes_.size())
-                        .arg(captureTimes_.size() / static_cast<double>(rate), 0, 'f', 1));
+                const qint64 maxPoints = static_cast<qint64>(rate) * 20; // 最多 20 秒
+                if (static_cast<qint64>(captureTimes_.size()) >= maxPoints) {
+                    captureActive_ = false;
+                    captureReady_ = true;
+                    captureButton_->setText(QStringLiteral("保存波形…"));
+                    captureLabel_->setText(QStringLiteral("已捕获 20 秒，点击保存"));
+                } else {
+                    captureLabel_->setText(
+                        QStringLiteral("捕获中：%1 点（约 %2 秒）")
+                            .arg(captureTimes_.size())
+                            .arg(captureTimes_.size() / static_cast<double>(rate), 0, 'f', 1));
+                }
             }
-        }
-    });
+        });
+    }
 
     // 一批数据只触发一次重绘，而不是每块都 update()。
     if (appended)
@@ -2399,11 +2466,61 @@ void MainWindow::showQuickStart()
 // 日志统一加时间戳，方便事后定位问题。
 void MainWindow::appendLog(const QString& message)
 {
-    logView_->appendPlainText(QStringLiteral("[%1] %2")
-                                  .arg(QTime::currentTime().toString("HH:mm:ss"))
-                                  .arg(message));
-    // 同步写文件日志：界面只保留最近 500 行，现场排障需要完整历史。
+    pendingLogs_.append(QStringLiteral("[%1] %2")
+                            .arg(QTime::currentTime().toString("HH:mm:ss"))
+                            .arg(message));
+    if (logFlushTimer_ == nullptr) {
+        logFlushTimer_ = new QTimer(this);
+        logFlushTimer_->setSingleShot(true);
+        connect(logFlushTimer_, &QTimer::timeout, this, &MainWindow::flushPendingLogs);
+    }
+    if (!logFlushTimer_->isActive())
+        logFlushTimer_->start(120);
+    // 文件日志由后台线程异步落盘，这里只入队，不再同步 flush。
     qInfo().noquote() << message;
+}
+
+void MainWindow::flushPendingLogs()
+{
+    if (pendingLogs_.isEmpty())
+        return;
+    if (logView_ != nullptr)
+        logView_->appendPlainText(pendingLogs_.join(QLatin1Char('\n')));
+    pendingLogs_.clear();
+}
+
+// 报警界面合并刷新：300ms 内的多条报警只触发一次顶部状态与报警表刷新。
+void MainWindow::scheduleAlarmUiRefresh()
+{
+    if (alarmUiTimer_ == nullptr) {
+        alarmUiTimer_ = new QTimer(this);
+        alarmUiTimer_->setSingleShot(true);
+        alarmUiTimer_->setInterval(300);
+        connect(alarmUiTimer_, &QTimer::timeout, this, [this] {
+            updateAlarmTab();
+            if (alarmPage_ != nullptr && tabs_ != nullptr
+                && tabs_->currentWidget() == alarmPage_)
+                alarmPage_->refresh();
+        });
+    }
+    if (!alarmUiTimer_->isActive())
+        alarmUiTimer_->start();
+}
+
+// 报警与设备关联：选中设备并切到监控页。
+void MainWindow::locateDeviceFromAlarm(const QString& deviceId)
+{
+    if (deviceId.isEmpty() || deviceModel_ == nullptr || deviceListView_ == nullptr
+        || tabs_ == nullptr)
+        return;
+    const int row = deviceModel_->rowForId(deviceId);
+    if (row >= 0) {
+        const QModelIndex target = deviceModel_->index(row, 0);
+        deviceListView_->setCurrentIndex(target);
+        deviceListView_->scrollTo(target);
+    }
+    if (tabs_->currentIndex() != TabMonitor)
+        tabs_->setCurrentIndex(TabMonitor);
 }
 
 } // namespace aegis::ui

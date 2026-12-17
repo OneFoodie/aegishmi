@@ -93,13 +93,19 @@ public:
     // ---- 报警 ----
     // 保存一条新报警，成功返回自增 id（失败返回 0）。
     int saveAlarm(const AlarmRecord& alarm);
+    // 批量事务保存报警，返回与输入顺序对应的自增 id（失败位置为 0）。
+    QVector<int> saveAlarmsBatch(const QVector<AlarmRecord>& alarms);
     bool clearAlarm(int alarmId, qint64 clearedAtMs);
+    // 批量事务清除报警（id, clearedAtMs）。
+    int clearAlarmsBatch(const QVector<QPair<int, qint64>>& clears);
     bool acknowledgeAlarm(int alarmId, const QString& user, qint64 ackAtMs);
     // 一键确认所有未确认报警，返回影响行数。
     int acknowledgeAll(const QString& user, qint64 ackAtMs);
     // 最近的报警（onlyActive 为 true 时只返回未恢复的）。
     QVector<AlarmRecord> recentAlarms(int limit = 500, bool onlyActive = false);
     int activeAlarmCount();
+    // 删除同一设备/通道/级别在 windowMs 内的重复报警记录，返回删除条数。
+    int removeDuplicateAlarms(qint64 windowMs = 20000);
 
 private:
     bool ensureSchema(QString* errorMessage);

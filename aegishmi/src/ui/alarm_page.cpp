@@ -15,12 +15,14 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
+#include <QVariant>
 
 namespace aegis::ui {
 
 namespace {
 
 constexpr int kColumnCount = 9;
+constexpr int kMaxAlarmRows = 200; // 只展示最近少量记录，降低刷新开销
 
 QTableWidgetItem* makeItem(const QString& text, Qt::Alignment alignment = Qt::AlignCenter)
 {
@@ -56,16 +58,19 @@ AlarmPage::AlarmPage(aegis::storage::SystemRepository* repository,
     ackButton_ = new QPushButton(QStringLiteral("确认选中"));
     ackAllButton_ = new QPushButton(QStringLiteral("全部确认"));
     shelveButton_ = new QPushButton(QStringLiteral("搁置 10 分钟"));
+    locateButton_ = new QPushButton(QStringLiteral("定位设备"));
     ackButton_->setToolTip(QStringLiteral("把选中的报警标记为已确认（仍需处理实际问题）"));
     ackAllButton_->setToolTip(QStringLiteral("确认当前列表中所有未确认报警"));
     shelveButton_->setToolTip(QStringLiteral(
         "ISA-18.2 搁置：10 分钟内该通道不再产生新报警；已存在的报警仍会正常恢复"));
+    locateButton_->setToolTip(QStringLiteral("选中报警所属设备并切换到监控页（也可双击报警行）"));
     info_ = new QLabel(QStringLiteral("暂无报警"));
 
     toolbar->addWidget(refreshButton);
     toolbar->addWidget(ackButton_);
     toolbar->addWidget(ackAllButton_);
     toolbar->addWidget(shelveButton_);
+    toolbar->addWidget(locateButton_);
     toolbar->addWidget(info_, 1);
 
     table_ = new QTableWidget(0, kColumnCount);
@@ -92,6 +97,11 @@ AlarmPage::AlarmPage(aegis::storage::SystemRepository* repository,
     connect(ackButton_, &QPushButton::clicked, this, &AlarmPage::acknowledgeSelected);
     connect(ackAllButton_, &QPushButton::clicked, this, &AlarmPage::acknowledgeAll);
     connect(shelveButton_, &QPushButton::clicked, this, &AlarmPage::shelveSelected);
+    connect(locateButton_, &QPushButton::clicked, this, &AlarmPage::locateSelected);
+    connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        if (row >= 0 && row < rows_.size())
+            emit deviceRequested(rows_.at(row).deviceId);
+    });
 
     refresh();
 }
@@ -113,8 +123,34 @@ void AlarmPage::refresh()
         return;
     }
 
-    rows_ = repository_->recentAlarms(500, false);
-    table_->setRowCount(rows_.size());
+    rows_ = repository_->recentAlarms(kMaxAlarmRows, false);
+
+    // 增量刷新：行数不变时复用已有单元格，只更新内容发生变化的项。
+    if (table_->rowCount() != rows_.size()) {
+        table_->setUpdatesEnabled(false);
+        table_->setRowCount(rows_.size());
+        table_->setUpdatesEnabled(true);
+    }
+
+    auto setCell = [this](int row, int column, const QString& text,
+                          Qt::Alignment align = Qt::AlignCenter,
+                          const QColor& color = QColor(),
+                          const QVariant& userData = QVariant()) {
+        QTableWidgetItem* item = table_->item(row, column);
+        if (item == nullptr) {
+            item = makeItem(text, align);
+            table_->setItem(row, column, item);
+        } else {
+            if (item->text() != text)
+                item->setText(text);
+            if (item->textAlignment() != static_cast<int>(align))
+                item->setTextAlignment(align);
+            if (color.isValid() && item->foreground().color() != color)
+                item->setForeground(color);
+        }
+        if (userData.isValid() && item->data(Qt::UserRole) != userData)
+            item->setData(Qt::UserRole, userData);
+    };
 
     int active = 0;
     int unacknowledged = 0;
@@ -125,38 +161,44 @@ void AlarmPage::refresh()
         if (!alarm.acknowledged)
             ++unacknowledged;
 
-        auto* timeItem = makeItem(formatTime(alarm.raisedAtMs));
-        timeItem->setData(Qt::UserRole, alarm.id);
-
-        table_->setItem(row, 0, timeItem);
-        table_->setItem(row, 1, makeItem(alarm.deviceName.isEmpty() ? alarm.deviceId
-                                                                    : alarm.deviceName,
-                                         Qt::AlignLeft | Qt::AlignVCenter));
-        table_->setItem(row, 2, makeItem(alarm.channelName));
-        table_->setItem(row, 3, makeItem(alarm.level));
-        table_->setItem(row, 4, makeItem(QStringLiteral("%1 %2")
-                                             .arg(alarm.value, 0, 'f', 1)
-                                             .arg(alarm.unit)));
-        table_->setItem(row, 5, makeItem(QStringLiteral("%1")
-                                             .arg(alarm.threshold, 0, 'f', 1)));
-
-        auto* stateItem = makeItem(alarm.clearedAtMs == 0 ? QStringLiteral("报警中")
-                                                          : QStringLiteral("已恢复"));
-        stateItem->setForeground(alarm.clearedAtMs == 0 ? QColor(0xC0, 0x39, 0x2B)
-                                                        : QColor(0x7F, 0x8C, 0x8D));
-        table_->setItem(row, 6, stateItem);
-
-        table_->setItem(row, 7, makeItem(alarm.acknowledged ? alarm.ackUser
-                                                            : QStringLiteral("—")));
-        table_->setItem(row, 8, makeItem(alarm.acknowledged
-                                             ? formatTime(alarm.ackAtMs)
-                                             : QStringLiteral("—")));
+        setCell(row, 0, formatTime(alarm.raisedAtMs), Qt::AlignCenter, QColor(),
+                alarm.id);
+        setCell(row, 1,
+                alarm.deviceName.isEmpty() ? alarm.deviceId : alarm.deviceName,
+                Qt::AlignLeft | Qt::AlignVCenter, QColor(), alarm.deviceId);
+        setCell(row, 2, alarm.channelName);
+        setCell(row, 3, alarm.level);
+        setCell(row, 4, QStringLiteral("%1 %2")
+                            .arg(alarm.value, 0, 'f', 1)
+                            .arg(alarm.unit));
+        setCell(row, 5, QStringLiteral("%1").arg(alarm.threshold, 0, 'f', 1));
+        setCell(row, 6,
+                alarm.clearedAtMs == 0 ? QStringLiteral("报警中")
+                                       : QStringLiteral("已恢复"),
+                Qt::AlignCenter,
+                alarm.clearedAtMs == 0 ? QColor(0xC0, 0x39, 0x2B)
+                                       : QColor(0x7F, 0x8C, 0x8D));
+        setCell(row, 7, alarm.acknowledged ? alarm.ackUser : QStringLiteral("—"));
+        setCell(row, 8, alarm.acknowledged ? formatTime(alarm.ackAtMs)
+                                          : QStringLiteral("—"));
     }
 
-    info_->setText(QStringLiteral("共 %1 条，未恢复 %2 条，未确认 %3 条")
-                       .arg(rows_.size())
-                       .arg(active)
-                       .arg(unacknowledged));
+    const QString infoText = QStringLiteral("共 %1 条，未恢复 %2 条，未确认 %3 条")
+                                 .arg(rows_.size())
+                                 .arg(active)
+                                 .arg(unacknowledged);
+    if (info_->text() != infoText)
+        info_->setText(infoText);
+}
+
+void AlarmPage::locateSelected()
+{
+    const int row = selectedRow();
+    if (row < 0 || row >= rows_.size()) {
+        info_->setText(QStringLiteral("请先选择一条报警"));
+        return;
+    }
+    emit deviceRequested(rows_.at(row).deviceId);
 }
 
 int AlarmPage::selectedAlarmId() const

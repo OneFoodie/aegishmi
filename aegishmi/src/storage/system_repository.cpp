@@ -1,6 +1,7 @@
 #include "storage/system_repository.h"
 
 #include <QDateTime>
+#include <QHash>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QVariant>
@@ -450,6 +451,76 @@ bool SystemRepository::clearAlarm(int alarmId, qint64 clearedAtMs)
     return query.exec() && query.numRowsAffected() > 0;
 }
 
+QVector<int> SystemRepository::saveAlarmsBatch(const QVector<AlarmRecord>& alarms)
+{
+    QVector<int> ids(alarms.size(), 0);
+    if (!db_.isOpen() || alarms.isEmpty())
+        return ids;
+
+    if (!db_.transaction())
+        return ids;
+    QSqlQuery query(db_);
+    query.prepare(QStringLiteral(
+        "INSERT INTO alarm_event(device_id, device_name, channel, channel_name, unit,"
+        " level, value, threshold, raised_at, cleared_at, acknowledged)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)"));
+    bool ok = true;
+    for (int i = 0; i < alarms.size(); ++i) {
+        const AlarmRecord& alarm = alarms.at(i);
+        query.addBindValue(alarm.deviceId);
+        query.addBindValue(alarm.deviceName);
+        query.addBindValue(alarm.channel);
+        query.addBindValue(alarm.channelName);
+        query.addBindValue(alarm.unit);
+        query.addBindValue(alarm.level);
+        query.addBindValue(alarm.value);
+        query.addBindValue(alarm.threshold);
+        query.addBindValue(alarm.raisedAtMs > 0 ? alarm.raisedAtMs
+                                                : QDateTime::currentMSecsSinceEpoch());
+        query.addBindValue(alarm.clearedAtMs > 0 ? QVariant(alarm.clearedAtMs) : QVariant());
+        if (!query.exec()) {
+            ok = false;
+            break;
+        }
+        ids[i] = query.lastInsertId().toInt();
+    }
+    if (!ok) {
+        db_.rollback();
+        return QVector<int>(alarms.size(), 0);
+    }
+    db_.commit();
+    return ids;
+}
+
+int SystemRepository::clearAlarmsBatch(const QVector<QPair<int, qint64>>& clears)
+{
+    if (!db_.isOpen() || clears.isEmpty())
+        return 0;
+    if (!db_.transaction())
+        return 0;
+
+    QSqlQuery query(db_);
+    query.prepare(QStringLiteral(
+        "UPDATE alarm_event SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL"));
+    int affected = 0;
+    bool ok = true;
+    for (const auto& item : clears) {
+        query.addBindValue(item.second);
+        query.addBindValue(item.first);
+        if (!query.exec()) {
+            ok = false;
+            break;
+        }
+        affected += query.numRowsAffected();
+    }
+    if (!ok) {
+        db_.rollback();
+        return 0;
+    }
+    db_.commit();
+    return affected;
+}
+
 bool SystemRepository::acknowledgeAlarm(int alarmId, const QString& user, qint64 ackAtMs)
 {
     if (!db_.isOpen() || alarmId <= 0)
@@ -535,6 +606,50 @@ int SystemRepository::activeAlarmCount()
         return 0;
     }
     return query.value(0).toInt();
+}
+
+int SystemRepository::removeDuplicateAlarms(qint64 windowMs)
+{
+    if (!db_.isOpen() || windowMs <= 0)
+        return 0;
+
+    // 按设备 + 通道 + 级别分组，按时间排序；同一组内距上一条保留记录
+    // 不足 windowMs 的视为重复数据删除。
+    QSqlQuery select(db_);
+    if (!select.exec(QStringLiteral(
+            "SELECT id, device_id, channel, level, raised_at FROM alarm_event"
+            " ORDER BY device_id, channel, level, raised_at, id")))
+        return 0;
+
+    QHash<QString, qint64> lastKept;
+    QVector<int> removeIds;
+    while (select.next()) {
+        const int id = select.value(0).toInt();
+        const QString key = select.value(1).toString() + QLatin1Char('#')
+                            + QString::number(select.value(2).toInt()) + QLatin1Char('#')
+                            + select.value(3).toString();
+        const qint64 raisedAt = select.value(4).toLongLong();
+        const auto it = lastKept.constFind(key);
+        if (it != lastKept.constEnd() && raisedAt - it.value() < windowMs) {
+            removeIds.append(id);
+            continue;
+        }
+        lastKept.insert(key, raisedAt);
+    }
+    if (removeIds.isEmpty())
+        return 0;
+
+    db_.transaction();
+    QSqlQuery del(db_);
+    del.prepare(QStringLiteral("DELETE FROM alarm_event WHERE id = ?"));
+    int removed = 0;
+    for (int id : removeIds) {
+        del.bindValue(0, id);
+        if (del.exec())
+            ++removed;
+    }
+    db_.commit();
+    return removed;
 }
 
 } // namespace aegis::storage

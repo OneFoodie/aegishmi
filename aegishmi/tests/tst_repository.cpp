@@ -455,6 +455,27 @@ void TstRepository::alarmLifecycle()
     QVERIFY(repository.clearAlarm(id, 123999));
     QCOMPARE(repository.activeAlarmCount(), 0);
     QVERIFY(repository.recentAlarms(10, true).isEmpty());
+
+    // 20 秒内同一设备/通道/级别的重复报警应被清理；不同设备相互独立。
+    alarm.raisedAtMs = 1000000;
+    QVERIFY(repository.saveAlarm(alarm) > 0);
+    alarm.raisedAtMs = 1005000;
+    QVERIFY(repository.saveAlarm(alarm) > 0); // dev1 重复
+    alarm.deviceId = QStringLiteral("dev2");
+    QVERIFY(repository.saveAlarm(alarm) > 0); // dev2 同类型不重复
+    QCOMPARE(repository.removeDuplicateAlarms(20000), 1);
+    alarms = repository.recentAlarms(20, false);
+    int dev1Recent = 0;
+    int dev2Count = 0;
+    for (const storage::AlarmRecord& item : alarms) {
+        if (item.deviceId == QLatin1String("dev1") && item.raisedAtMs >= 1000000
+            && item.raisedAtMs <= 1005000)
+            ++dev1Recent;
+        if (item.deviceId == QLatin1String("dev2"))
+            ++dev2Count;
+    }
+    QCOMPARE(dev1Recent, 1);
+    QCOMPARE(dev2Count, 1);
 }
 
 // 工单 + 追溯：一码一测计数、首件通过率、复测标记、不良步骤排名。

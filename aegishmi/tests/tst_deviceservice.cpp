@@ -1036,7 +1036,8 @@ void TstDeviceService::alarmMonitorRaisesAndClears()
     QCOMPARE(monitor.openCount(), 0);
     QCOMPARE(repository.activeAlarmCount(), 0);
 
-    // 均值未越限但窗口内出现尖峰：按瞬时值（max）仍应触发高报警。
+    // 均值未越限但窗口内出现尖峰：按瞬时值（max）触发；但 20 秒内同设备/通道/级别
+    // 重复报警会被抑制（不落库、不重复通知），内部仍保持报警状态避免每秒重试。
     service::DeviceSummary spike;
     spike.epochSec = 2;
     spike.channels.resize(2);
@@ -1049,22 +1050,41 @@ void TstDeviceService::alarmMonitorRaisesAndClears()
     spike.channels[1].maxValue = 500.0;
     spike.channels[1].sampleCount = 100;
     monitor.onSummary(QStringLiteral("dev1"), spike);
-    QCOMPARE(raised, 2);
-    QCOMPARE(monitor.openCount(), 1);
+    QCOMPARE(raised, 1);
+    QCOMPARE(monitor.openCount(), 0);
+    QCOMPARE(repository.activeAlarmCount(), 0);
 
-    // 整个窗口回落到回差以内才恢复（去抖）。
+    // 被抑制的重复报警恢复正常后不产生额外 clear 事件。
     monitor.onSummary(QStringLiteral("dev1"), summaryWith(5000.0, 500.0));
-    QCOMPARE(cleared, 2);
+    QCOMPARE(cleared, 1);
     QCOMPARE(monitor.openCount(), 0);
 
-    // 低于下限：进入低报警。
+    // 低于下限：进入低报警（不同级别/通道不受高报警去重影响）。
     monitor.onSummary(QStringLiteral("dev1"), summaryWith(5000.0, 50.0));
-    QCOMPARE(raised, 3);
+    QCOMPARE(raised, 2);
     QCOMPARE(repository.activeAlarmCount(), 1);
 
-    const auto alarms = repository.recentAlarms(10, false);
-    QCOMPARE(alarms.size(), 3);
+    auto alarms = repository.recentAlarms(10, false);
+    QCOMPARE(alarms.size(), 2);
     QVERIFY(alarms.first().level == QLatin1String("LOW"));
+    QCOMPARE(alarms.first().deviceId, QStringLiteral("dev1"));
+
+    // 报警按设备关联：dev2 的同类高报警不受 dev1 去重影响，独立落库。
+    service::DeviceSpec spec2 = spec;
+    spec2.id = QStringLiteral("dev2");
+    spec2.name = QStringLiteral("测试设备2");
+    QVERIFY(manager.addDevice(spec2, config));
+    monitor.onSummary(QStringLiteral("dev2"), summaryWith(6500.0, 500.0));
+    QCOMPARE(raised, 3);
+    QCOMPARE(repository.activeAlarmCount(), 2);
+    alarms = repository.recentAlarms(10, false);
+    QCOMPARE(alarms.size(), 3);
+    bool hasDev2High = false;
+    for (const storage::AlarmRecord& alarm : alarms)
+        hasDev2High = hasDev2High
+                      || (alarm.deviceId == QLatin1String("dev2")
+                          && alarm.level == QLatin1String("HIGH"));
+    QVERIFY(hasDev2High);
 }
 
 // ISA-18.2 搁置：搁置期间不产生新报警，已存在的报警仍按条件恢复。

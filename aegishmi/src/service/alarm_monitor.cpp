@@ -23,6 +23,8 @@ AlarmMonitor::AlarmMonitor(DeviceManager* manager,
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         for (const aegis::storage::AlarmRecord& alarm : stale)
             repository_->clearAlarm(alarm.id, now);
+        // 清理历史遗留的 20 秒内重复报警记录，避免界面继续显示重复数据。
+        repository_->removeDuplicateAlarms(kDedupWindowMs);
     }
 }
 
@@ -102,6 +104,20 @@ void AlarmMonitor::shelve(const QString& deviceId, int channel, int minutes)
     const qint64 until = QDateTime::currentMSecsSinceEpoch()
         + static_cast<qint64>(qMax(1, minutes)) * 60 * 1000;
     shelvedUntil_.insert(deviceId + QLatin1Char('#') + QString::number(channel), until);
+    emit shelved(deviceId, channel, minutes);
+}
+
+void AlarmMonitor::ingestEngineAlarm(const aegis::storage::AlarmRecord& alarm)
+{
+    ++openCount_;
+    emit alarmRaised(alarm);
+}
+
+void AlarmMonitor::ingestEngineCleared(int alarmId, const QString& deviceId)
+{
+    if (openCount_ > 0)
+        --openCount_;
+    emit alarmCleared(alarmId, deviceId);
 }
 
 bool AlarmMonitor::isShelved(const QString& deviceId, int channel) const
@@ -116,6 +132,20 @@ void AlarmMonitor::raiseChannel(const QString& deviceId, const QString& deviceNa
                                 int channel, const aegis::core::DeviceChannel& meta,
                                 double value, int level, ChannelState& state)
 {
+    const QString levelName = level > 0 ? QStringLiteral("HIGH") : QStringLiteral("LOW");
+    // 去重键包含设备 id：同一设备/通道/级别 20 秒内只保留一条报警数据。
+    const QString key = deviceId + QLatin1Char('#') + QString::number(channel)
+                        + QLatin1Char('#') + levelName;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const auto last = lastRaisedAt_.constFind(key);
+    if (last != lastRaisedAt_.constEnd() && now - last.value() < kDedupWindowMs) {
+        // 抑制重复报警：保持内部状态但不写库、不发信号，恢复时也无需清理。
+        state.level = level;
+        state.alarmId = 0;
+        return;
+    }
+    lastRaisedAt_.insert(key, now);
+
     aegis::storage::AlarmRecord alarm;
     alarm.deviceId = deviceId;
     alarm.deviceName = deviceName;
@@ -124,10 +154,10 @@ void AlarmMonitor::raiseChannel(const QString& deviceId, const QString& deviceNa
                              ? QStringLiteral("CH%1").arg(channel)
                              : meta.name;
     alarm.unit = meta.unit;
-    alarm.level = level > 0 ? QStringLiteral("HIGH") : QStringLiteral("LOW");
+    alarm.level = levelName;
     alarm.value = value;
     alarm.threshold = level > 0 ? meta.high : meta.low;
-    alarm.raisedAtMs = QDateTime::currentMSecsSinceEpoch();
+    alarm.raisedAtMs = now;
 
     if (repository_ != nullptr) {
         alarm.id = repository_->saveAlarm(alarm);
@@ -150,13 +180,15 @@ void AlarmMonitor::clearChannel(const QString& deviceId, ChannelState& state)
     state.alarmId = 0;
     state.level = 0;
 
-    if (alarmId > 0 && repository_ != nullptr)
+    if (alarmId <= 0)
+        return; // 被 20 秒去重抑制的报警未落库，也没有计数与通知
+
+    if (repository_ != nullptr)
         repository_->clearAlarm(alarmId, QDateTime::currentMSecsSinceEpoch());
 
     if (openCount_ > 0)
         --openCount_;
-    if (alarmId > 0)
-        emit alarmCleared(alarmId, deviceId);
+    emit alarmCleared(alarmId, deviceId);
 }
 
 } // namespace aegis::service

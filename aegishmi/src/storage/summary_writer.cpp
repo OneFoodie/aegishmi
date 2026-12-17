@@ -95,6 +95,20 @@ void SummaryWriter::enqueue(const QString& deviceId,
     }, Qt::QueuedConnection);
 }
 
+void SummaryWriter::enqueueBatch(
+    const QVector<QPair<QString, aegis::service::DeviceSummary>>& batch)
+{
+    if (!started_ || batch.isEmpty())
+        return;
+
+    QMetaObject::invokeMethod(this, [this, batch] {
+        for (const auto& item : batch)
+            appendRows(item.first, item.second);
+        if (pending_.size() >= kFlushRowLimit)
+            flush();
+    }, Qt::QueuedConnection);
+}
+
 void SummaryWriter::appendRows(const QString& deviceId,
                                const aegis::service::DeviceSummary& summary)
 {

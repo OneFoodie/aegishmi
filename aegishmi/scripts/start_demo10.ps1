@@ -61,7 +61,7 @@ if (Test-Path $cache) {
         if (Test-Path $compilerBin) { $env:PATH = "$compilerBin;$env:PATH" }
     }
 }
-foreach ($fallback in @('D:\Qt\6.8.3\mingw_64\bin', 'D:\Qt\Tools\mingw1310_64\bin')) {
+foreach ($fallback in @('C:\Qt\Tools\mingw1510_64\bin', 'C:\Qt\Tools\mingw1310_64\bin', 'D:\Qt\Tools\mingw1310_64\bin')) {
     if (Test-Path $fallback) { $env:PATH = "$fallback;$env:PATH" }
 }
 
@@ -102,10 +102,15 @@ if ($devices.Count -eq 0) {
     exit 2
 }
 
-# ---- 启动模拟器（已在运行则复用，避免端口冲突）----
+# ---- 启动模拟器（已有进程且清单端口全部就绪才复用，避免误复用其它拓扑）----
 $existing = Get-Process aegis_sim -ErrorAction SilentlyContinue
 if ($null -ne $existing) {
-    Write-Host "检测到已有 $($existing.Count) 个 aegis_sim 进程，直接复用。" -ForegroundColor Yellow
+    $notReady = @($devices | ForEach-Object { [int]$_.port } | Where-Object { -not (Test-LocalPort $_) })
+    if ($notReady.Count -gt 0) {
+        Write-Error "检测到已有 aegis_sim 进程，但清单端口未全部就绪（$($notReady -join ', ')），请先执行：pwsh scripts\start_demo10.ps1 -Stop"
+        exit 2
+    }
+    Write-Host "检测到已有 $($existing.Count) 个 aegis_sim 进程且端口已就绪，直接复用。" -ForegroundColor Yellow
 }
 else {
     Write-Host "启动 $($devices.Count) 台模拟仪表..." -ForegroundColor Cyan
@@ -115,6 +120,10 @@ else {
             '--modbus-port', '0',
             '--opcua-port', '0',
             '--scpi-port', '0',
+            '--mqtt-port', '0',
+            '--eip-port', '0',
+            '--hsms-port', '0',
+            '--fleet-count', '0',
             '--config', $simConfig
         ) | Out-Null
     }

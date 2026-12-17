@@ -12,7 +12,7 @@ if not exist "%DIST%\aegis_sim.exe" (
     exit /b 1
 )
 
-start "aegis_sim-1" /D "%DIST%" "%DIST%\aegis_sim.exe" --port 9527 --modbus-port 5020 --opcua-port 4840 --config "%DIST%\configs\devices\active.json"
-start "aegis_sim-2" /D "%DIST%" "%DIST%\aegis_sim.exe" --port 9528 --modbus-port 5021 --opcua-port 4841 --config "%DIST%\configs\devices\lab_32ch.json"
+start "aegis_sim-1" /D "%DIST%" "%DIST%\aegis_sim.exe" --port 9527 --modbus-port 5020 --opcua-port 4840 --scpi-port 0 --mqtt-port 0 --eip-port 0 --hsms-port 0 --fleet-count 0 --config "%DIST%\configs\devices\active.json"
+start "aegis_sim-2" /D "%DIST%" "%DIST%\aegis_sim.exe" --port 9528 --modbus-port 5021 --opcua-port 4841 --scpi-port 0 --mqtt-port 0 --eip-port 0 --hsms-port 0 --fleet-count 0 --config "%DIST%\configs\devices\lab_32ch.json"
 
 start "aegis_hmi" /D "%DIST%" "%DIST%\aegis_hmi.exe"

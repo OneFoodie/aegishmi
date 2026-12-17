@@ -232,6 +232,32 @@ add_library(aegis_core STATIC
     src/storage/system_repository.h
     src/storage/summary_writer.cpp
     src/storage/summary_writer.h
+    src/engine/time_wheel.cpp
+    src/engine/time_wheel.h
+    src/engine/protocol_handler.cpp
+    src/engine/protocol_handler.h
+    src/engine/handlers/custom_handler.cpp
+    src/engine/handlers/custom_handler.h
+    src/engine/handlers/modbus_tcp_handler.cpp
+    src/engine/handlers/modbus_tcp_handler.h
+    src/engine/handlers/scpi_handler.cpp
+    src/engine/handlers/scpi_handler.h
+    src/engine/handlers/mqtt_handler.cpp
+    src/engine/handlers/mqtt_handler.h
+    src/engine/handlers/eip_handler.cpp
+    src/engine/handlers/eip_handler.h
+    src/engine/io_shard.cpp
+    src/engine/io_shard.h
+    src/engine/io_engine.cpp
+    src/engine/io_engine.h
+    src/engine/connection_scheduler.cpp
+    src/engine/connection_scheduler.h
+    src/engine/channel_alarm_evaluator.cpp
+    src/engine/channel_alarm_evaluator.h
+    src/engine/telemetry_aggregator.cpp
+    src/engine/telemetry_aggregator.h
+    src/engine/engine_facade.cpp
+    src/engine/engine_facade.h
 )
 
 # PUBLIC：本工程内所有目标都能以 "protocol/frame.h" 这种形式包含头文件。
@@ -277,6 +303,8 @@ set(AEGIS_UI_SOURCES
     src/ui/audit_page.h
     src/ui/dashboard_page.cpp
     src/ui/dashboard_page.h
+    src/ui/device_list_model.cpp
+    src/ui/device_list_model.h
     src/ui/flow_editor_dialog.cpp
     src/ui/flow_editor_dialog.h
     src/ui/history_page.cpp
@@ -562,3 +590,47 @@ qt_add_executable(aegis_linkcheck
     tools/linkcheck.cpp
 )
 target_link_libraries(aegis_linkcheck PRIVATE aegis_core)
+
+# v2 引擎：批量连接调度（1000 端口并发/超时/手动断开）
+qt_add_executable(tst_connection_scheduler
+    tests/tst_connection_scheduler.cpp
+)
+target_link_libraries(tst_connection_scheduler PRIVATE aegis_core Qt6::Test)
+add_test(NAME tst_connection_scheduler COMMAND tst_connection_scheduler)
+
+# v2 引擎：遥测聚合/报警状态机/队列/快照合并
+qt_add_executable(tst_telemetry_aggregator
+    tests/tst_telemetry_aggregator.cpp
+)
+target_link_libraries(tst_telemetry_aggregator PRIVATE aegis_core Qt6::Test)
+add_test(NAME tst_telemetry_aggregator COMMAND tst_telemetry_aggregator)
+
+# v2 引擎：各协议处理器端到端（自定义/Modbus/SCPI/MQTT/EIP）
+qt_add_executable(tst_engine_handlers
+    tests/tst_engine_handlers.cpp
+    simulator/servers/mqtt_broker.cpp
+    simulator/servers/mqtt_broker.h
+    simulator/servers/eip_server.cpp
+    simulator/servers/eip_server.h
+)
+target_include_directories(tst_engine_handlers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/simulator)
+target_link_libraries(tst_engine_handlers PRIVATE aegis_core Qt6::Test)
+add_test(NAME tst_engine_handlers COMMAND tst_engine_handlers)
+
+# UI 设备列表模型：1000 行初始化与 O(1) 增量更新
+qt_add_executable(tst_device_model
+    tests/tst_device_model.cpp
+    src/ui/device_list_model.cpp
+    src/ui/device_list_model.h
+)
+target_link_libraries(tst_device_model PRIVATE aegis_core Qt6::Test Qt6::Gui)
+add_test(NAME tst_device_model COMMAND tst_device_model)
+
+# 1000 台设备集群压测工具（连接耗时/帧率/CPU/内存）
+qt_add_executable(aegis_fleet_bench
+    tools/fleet_bench.cpp
+)
+target_link_libraries(aegis_fleet_bench PRIVATE aegis_core)
+if(WIN32)
+    target_link_libraries(aegis_fleet_bench PRIVATE psapi)
+endif()

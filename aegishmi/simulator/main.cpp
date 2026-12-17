@@ -4,6 +4,7 @@
 #include <QList>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QThread>
 #include <QTimer>
 
 #include <algorithm> // std::clamp
@@ -67,7 +68,7 @@ public:
         , channelCount_(config.channelCount)
         , sampleRateHz_(config.sampleRateHz)
         , rng_(42)              // 固定随机种子：每次运行噪声序列一致，便于复现
-        , noise_(-1200, 1200)   // 均匀分布区间
+        , noise_(-20, 20)       // 温度通道本底噪声 ±20℃，避免越过 active.json 阈值
     {
         // 有新客户端接入
         connect(&server_, &QTcpServer::newConnection, this, &DeviceSimulator::onNewConnection);
@@ -350,7 +351,8 @@ private slots:
             return (4.0 * std::fabs(phase - 0.5) - 1.0) * 9000.0;
         }
         case 2:
-            return static_cast<double>(noise_(rng_)); // 传感器本底噪声
+            // 温度通道：50℃ 附近 ±20℃ 本底噪声（active.json 阈值 400/-100）。
+            return 50.0 + static_cast<double>(noise_(rng_));
         default: {
             const double phase = std::fmod(t * (1.0 + 0.02 * channel), 1.0);
             return (phase * 2.0 - 1.0) * 7000.0;
@@ -830,6 +832,7 @@ int main(int argc, char* argv[])
     QString secsProfile = QStringLiteral("generic"); // generic / probe（探针台）
     int fleetCount = 1000;   // 虚拟设备集群规模：127.0.0.1 端口段各占一台
     quint16 fleetBasePort = 10000; // 集群起始端口（10000-10999）
+    int fleetShards = 0;     // 0 = 按 CPU 核数推导
     QString configPath;
     // SECS 异常注入：用于验证上位机的失败、重连与报警路径。
     int faultHcack = -1;
@@ -865,6 +868,8 @@ int main(int argc, char* argv[])
             fleetCount = nextValue().toInt();
         else if (arg == QLatin1String("--fleet-base-port"))
             fleetBasePort = static_cast<quint16>(nextValue().toUShort());
+        else if (arg == QLatin1String("--fleet-shards"))
+            fleetShards = nextValue().toInt();
         else if (arg == QLatin1String("--config"))
             configPath = nextValue();
         else if (arg == QLatin1String("--fault-hcack"))
@@ -903,10 +908,13 @@ int main(int argc, char* argv[])
     // 1000 台虚拟设备：仅回环地址，端口段 10000-10999，统一走自定义帧协议。
     // 上位机扫描该端口段即可发现全部设备（序列号 SN0001..SN1000 唯一）。
     aegis::sim::FleetServer fleet(config);
+    fleet.setShardCount(fleetShards);
     if (fleetCount > 0) {
         const int started = fleet.listen(QHostAddress::LocalHost, fleetBasePort, fleetCount);
-        qInfo("Fleet 虚拟设备：%d/%d 台已监听（127.0.0.1:%d 起，自定义协议）",
-              started, fleetCount, static_cast<int>(fleetBasePort));
+        qInfo("Fleet 虚拟设备：%d/%d 台已监听（127.0.0.1:%d 起，%d 分片）",
+              started, fleetCount, static_cast<int>(fleetBasePort),
+              fleetShards > 0 ? fleetShards
+                              : qBound(2, qMax(1, QThread::idealThreadCount()) / 4, 4));
     }
 
     // 半导体设备模拟端：SECS/GEM（HSMS-SS），0 表示关闭。

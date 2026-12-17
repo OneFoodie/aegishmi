@@ -62,7 +62,7 @@ if (Test-Path $cache) {
         if (Test-Path $compilerBin) { $env:PATH = "$compilerBin;$env:PATH" }
     }
 }
-foreach ($fallback in @('D:\Qt\6.8.3\mingw_64\bin', 'D:\Qt\Tools\mingw1310_64\bin')) {
+foreach ($fallback in @('C:\Qt\Tools\mingw1510_64\bin', 'C:\Qt\Tools\mingw1310_64\bin', 'D:\Qt\Tools\mingw1310_64\bin')) {
     if (Test-Path $fallback) { $env:PATH = "$fallback;$env:PATH" }
 }
 
@@ -88,9 +88,18 @@ function Test-LocalPort([int]$Port) {
     }
 }
 
-# ---- 启动模拟器（已在运行则复用，避免端口冲突）----
+# ---- 启动模拟器（已有进程且 5 个协议段的抽查端口全部就绪才复用）----
+$probePorts = @(10000, 10700, 10800, 10900, 10999)
 $sim = Get-Process aegis_sim -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($null -eq $sim) {
+if ($null -ne $sim) {
+    $notReady = @($probePorts | Where-Object { -not (Test-LocalPort $_) })
+    if ($notReady.Count -gt 0) {
+        Write-Error "检测到已有 aegis_sim 进程，但集群端口未全部就绪（$($notReady -join ', ')），请先执行：pwsh scripts\start_fleet1000.ps1 -Stop"
+        exit 2
+    }
+    Write-Host "检测到已有 aegis_sim 进程（PID $($sim.Id)）且集群端口已就绪，直接复用。" -ForegroundColor Yellow
+}
+else {
     Write-Host "启动模拟器：$FleetCount 台多协议虚拟设备（127.0.0.1:10000-10999）..." -ForegroundColor Cyan
     $simLog = Join-Path $env:TEMP 'aegis_sim_fleet1000.log'
     $simErr = Join-Path $env:TEMP 'aegis_sim_fleet1000.err'
@@ -99,18 +108,16 @@ if ($null -eq $sim) {
         -WorkingDirectory $BuildDir -WindowStyle Hidden `
         -RedirectStandardOutput $simLog -RedirectStandardError $simErr -PassThru
 }
-else {
-    Write-Host "检测到已有 aegis_sim 进程（PID $($sim.Id)），直接复用。" -ForegroundColor Yellow
-}
 
-# ---- 等待端口就绪 ----
+# ---- 等待 5 个协议代表端口全部就绪 ----
 $deadline = (Get-Date).AddSeconds(30)
+$allReady = $false
 while ((Get-Date) -lt $deadline) {
-    $ready = @(10000, 10700, 10800, 10900, 10999 | Where-Object { Test-LocalPort $_ }).Count
-    if ($ready -ge 3) { break }
+    $ready = @($probePorts | Where-Object { Test-LocalPort $_ }).Count
+    if ($ready -eq $probePorts.Count) { $allReady = $true; break }
     Start-Sleep -Milliseconds 500
 }
-if ((Get-Date) -ge $deadline) {
+if (-not $allReady) {
     Write-Warning "模拟器端口未全部就绪，请查看日志：$env:TEMP\aegis_sim_fleet1000.err"
 }
 

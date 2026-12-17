@@ -40,10 +40,15 @@ public:
     // 观察员只读：禁用确认按钮。
     void setAckAllowed(bool allowed);
 
+signals:
+    // 报警与设备关联：双击报警行或点“定位设备”时请求定位到对应设备。
+    void deviceRequested(const QString& deviceId);
+
 private slots:
     void acknowledgeSelected();
     void acknowledgeAll();
     void shelveSelected();
+    void locateSelected();
 
 private:
     int selectedAlarmId() const;
@@ -58,6 +63,7 @@ private:
     QPushButton* ackButton_ = nullptr;
     QPushButton* ackAllButton_ = nullptr;
     QPushButton* shelveButton_ = nullptr;
+    QPushButton* locateButton_ = nullptr;
     bool ackAllowed_ = true;
 };
 
