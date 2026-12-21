@@ -155,7 +155,6 @@ std::uint64_t TelemetryAggregator::droppedChunks() const
 void TelemetryAggregator::run()
 {
     QString openedDbPath;
-    QVector<SummaryBatchItem> pendingSummaries;
     while (!stopRequested_.load(std::memory_order_acquire)) {
         {
             QString desired;
@@ -191,16 +190,12 @@ void TelemetryAggregator::run()
             lastSnapshotMs_ = nowMs;
             evaluateAlarms(nowMs);
             publishSnapshot(nowMs);
+            if (!pendingSummaryBatch_.isEmpty()) {
+                if (summaryCallback_)
+                    summaryCallback_(pendingSummaryBatch_);
+                pendingSummaryBatch_.clear();
+            }
         }
-
-        // 摘要按秒边界由 processChunk 触发收集，这里在每批末尾统一发布。
-        if (!pendingSummaries.isEmpty()) {
-            if (summaryCallback_)
-                summaryCallback_(pendingSummaries);
-            pendingSummaries.clear();
-        }
-        // processChunk 内部使用成员待发送缓冲（通过临时收集）：见下方处理。
-        // 为避免每次 chunk 分配，把摘要收集放在 processBatch 内置回调。
         if (stopRequested_.load(std::memory_order_acquire))
             break;
     }
@@ -212,15 +207,16 @@ void TelemetryAggregator::run()
     checkCaptures(steadyMs() + 1000);
     QVector<SummaryBatchItem> tail;
     flushAllSummaries(&tail);
-    if (!tail.isEmpty() && summaryCallback_)
-        summaryCallback_(tail);
+    if (!tail.isEmpty())
+        pendingSummaryBatch_ += tail;
+    if (!pendingSummaryBatch_.isEmpty() && summaryCallback_) {
+        summaryCallback_(pendingSummaryBatch_);
+        pendingSummaryBatch_.clear();
+    }
 }
 
 void TelemetryAggregator::processBatch(std::vector<SampleChunk>& batch)
 {
-    // 摘要回调在 processBatch 内统一收集，避免每 chunk 触发跨线程事件。
-    QVector<SummaryBatchItem> pendingSummaries;
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
 
     for (SampleChunk& chunk : batch) {
         if (chunk.channelCount <= 0 || chunk.samples.empty())
@@ -259,7 +255,7 @@ void TelemetryAggregator::processBatch(std::vector<SampleChunk>& batch)
                         hasData = true;
                     }
                     if (hasData)
-                        pendingSummaries.append(SummaryBatchItem{info.deviceId, summary});
+                        pendingSummaryBatch_.append(SummaryBatchItem{info.deviceId, summary});
                 }
                 accum.reset(channels);
                 accum.sec = chunk.wallMs / 1000;
@@ -363,9 +359,6 @@ void TelemetryAggregator::processBatch(std::vector<SampleChunk>& batch)
         }
     }
 
-    if (!pendingSummaries.isEmpty() && summaryCallback_)
-        summaryCallback_(pendingSummaries);
-    Q_UNUSED(nowMs);
 }
 
 void TelemetryAggregator::flushSummary(quint32 linkKey, QVector<SummaryBatchItem>* batch)

@@ -150,6 +150,7 @@ private:
 
     QHash<quint64, CaptureSession> captures_; // 聚合器线程私有
     QHash<quint32, SummaryAccum> summaries_;  // 聚合器线程私有
+    QVector<SummaryBatchItem> pendingSummaryBatch_; // 聚合器线程私有，按 200ms 批次发布
 
     ChannelAlarmEvaluator alarmEvaluator_;
     std::unique_ptr<aegis::storage::SystemRepository> repository_;

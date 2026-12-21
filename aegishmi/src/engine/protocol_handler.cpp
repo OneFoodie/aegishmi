@@ -3,9 +3,7 @@
 #include "engine/command_broker.h"
 #include "engine/sample_queue.h"
 
-#include <QAbstractSocket>
 #include <QDateTime>
-#include <QTcpSocket>
 
 #include <algorithm>
 #include <cmath>
@@ -14,8 +12,8 @@ namespace aegis::engine {
 
 void LinkContext::sendBytes(const QByteArray& data)
 {
-    if (socket != nullptr && socket->state() == QAbstractSocket::ConnectedState && !data.isEmpty())
-        socket->write(data);
+    if (transportConnected && send && !data.isEmpty())
+        send(data);
 }
 
 void LinkContext::complete(quint64 requestId, bool ok, quint8 status, const QString& text)

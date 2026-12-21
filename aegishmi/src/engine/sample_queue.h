@@ -32,14 +32,22 @@ public:
         cv_.notify_one();
     }
 
-    // 最多等待 maxWaitMs，取出当前全部数据块。stop=true 时立即返回剩余数据。
+    // 最多等待 maxWaitMs 形成一个批窗口，取出当前全部数据块。
+    // 首块到达后继续收集到窗口结束（或队列满/停止），避免逐块唤醒聚合线程。
     std::vector<SampleChunk> takeBatch(int maxWaitMs, bool* stopped = nullptr)
     {
         std::vector<SampleChunk> batch;
         std::unique_lock<std::mutex> lock(mutex_);
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(qMax(0, maxWaitMs));
         if (queue_.empty() && !stop_) {
-            cv_.wait_for(lock, std::chrono::milliseconds(maxWaitMs),
-                         [this] { return !queue_.empty() || stop_; });
+            cv_.wait_until(lock, deadline, [this] { return !queue_.empty() || stop_; });
+        }
+        if (maxWaitMs > 0 && !stop_ && !queue_.empty()) {
+            while (!stop_ && queue_.size() < capacity_
+                   && std::chrono::steady_clock::now() < deadline) {
+                cv_.wait_until(lock, deadline);
+            }
         }
         if (stopped != nullptr)
             *stopped = stop_;

@@ -3,7 +3,6 @@
 #include "engine/io_shard.h"
 
 #include <QObject>
-#include <QThread>
 #include <QVector>
 
 #include <atomic>
@@ -13,7 +12,7 @@ namespace aegis::engine {
 class CommandBroker;
 class SampleQueue;
 
-// I/O 分片引擎：按核数创建 N 个事件循环线程，按最少连接数分配链路。
+// I/O 分片引擎：按核数创建 N 个原生 IOCP 分片线程，按最少连接数分配链路。
 class IoEngine : public QObject {
     Q_OBJECT
 
@@ -44,7 +43,6 @@ signals:
 private:
     struct ShardSlot {
         IoShard* shard = nullptr;
-        QThread* thread = nullptr;
         std::atomic<int> loads{0};
     };
 

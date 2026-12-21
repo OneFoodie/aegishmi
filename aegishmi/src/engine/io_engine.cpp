@@ -3,7 +3,6 @@
 #include "engine/command_broker.h"
 #include "engine/sample_queue.h"
 
-#include <QMetaObject>
 #include <QThread>
 
 #include <algorithm>
@@ -26,10 +25,7 @@ IoEngine::IoEngine(SampleQueue* queue, CommandBroker* broker, int shardCount,
     shards_.reserve(count);
     for (int i = 0; i < count; ++i) {
         auto* slot = new ShardSlot();
-        slot->thread = new QThread();
-        slot->thread->setObjectName(QStringLiteral("AegisIoShard-%1").arg(i));
         slot->shard = new IoShard(i, queue, broker);
-        slot->shard->moveToThread(slot->thread);
 
         connect(slot->shard, &IoShard::connectionChanged, this,
                 [this](quint32 key, bool connected, const QString& detail) {
@@ -44,9 +40,6 @@ IoEngine::IoEngine(SampleQueue* queue, CommandBroker* broker, int shardCount,
                     emit logMessage(key, message);
                 }, Qt::QueuedConnection);
 
-        slot->thread->start();
-        QMetaObject::invokeMethod(slot->shard, [shard = slot->shard] { shard->start(); },
-                                  Qt::QueuedConnection);
         shards_.append(slot);
     }
 }
@@ -78,9 +71,7 @@ void IoEngine::addLink(int shardIndex, const LinkInit& init)
         return;
     ShardSlot* slot = shards_.at(shardIndex);
     slot->loads.fetch_add(1, std::memory_order_relaxed);
-    QMetaObject::invokeMethod(slot->shard, [shard = slot->shard, init] {
-        shard->addLink(init);
-    }, Qt::QueuedConnection);
+    slot->shard->addLink(init);
 }
 
 void IoEngine::removeLink(int shardIndex, quint32 key)
@@ -89,36 +80,27 @@ void IoEngine::removeLink(int shardIndex, quint32 key)
         return;
     ShardSlot* slot = shards_.at(shardIndex);
     slot->loads.fetch_sub(1, std::memory_order_relaxed);
-    QMetaObject::invokeMethod(slot->shard, [shard = slot->shard, key] {
-        shard->removeLink(key);
-    }, Qt::QueuedConnection);
+    slot->shard->removeLink(key);
 }
 
 void IoEngine::connectLink(int shardIndex, quint32 key, const service::LinkSpec& spec)
 {
     if (stopped_ || shardIndex < 0 || shardIndex >= shards_.size())
         return;
-    IoShard* shard = shards_.at(shardIndex)->shard;
-    QMetaObject::invokeMethod(shard, [shard, key, spec] { shard->connectLink(key, spec); },
-                              Qt::QueuedConnection);
+    shards_.at(shardIndex)->shard->connectLink(key, spec);
 }
 
 void IoEngine::disconnectLink(int shardIndex, quint32 key, bool manual)
 {
     if (stopped_ || shardIndex < 0 || shardIndex >= shards_.size())
         return;
-    IoShard* shard = shards_.at(shardIndex)->shard;
-    QMetaObject::invokeMethod(shard, [shard, key, manual] {
-        shard->disconnectLink(key, manual);
-    }, Qt::QueuedConnection);
+    shards_.at(shardIndex)->shard->disconnectLink(key, manual);
 }
 
 void IoEngine::closeAll()
 {
-    for (ShardSlot* slot : shards_) {
-        QMetaObject::invokeMethod(slot->shard, [shard = slot->shard] { shard->closeAll(); },
-                                  Qt::QueuedConnection);
-    }
+    for (ShardSlot* slot : shards_)
+        slot->shard->closeAll();
 }
 
 void IoEngine::sendCommand(int shardIndex, quint32 key, quint64 requestId,
@@ -126,10 +108,7 @@ void IoEngine::sendCommand(int shardIndex, quint32 key, quint64 requestId,
 {
     if (stopped_ || shardIndex < 0 || shardIndex >= shards_.size())
         return;
-    IoShard* shard = shards_.at(shardIndex)->shard;
-    QMetaObject::invokeMethod(shard, [shard, key, requestId, command, channel, value] {
-        shard->sendCommand(key, requestId, command, channel, value);
-    }, Qt::QueuedConnection);
+    shards_.at(shardIndex)->shard->sendCommand(key, requestId, command, channel, value);
 }
 
 void IoEngine::queryText(int shardIndex, quint32 key, quint64 requestId,
@@ -137,10 +116,7 @@ void IoEngine::queryText(int shardIndex, quint32 key, quint64 requestId,
 {
     if (stopped_ || shardIndex < 0 || shardIndex >= shards_.size())
         return;
-    IoShard* shard = shards_.at(shardIndex)->shard;
-    QMetaObject::invokeMethod(shard, [shard, key, requestId, cmd, timeoutMs] {
-        shard->queryText(key, requestId, cmd, timeoutMs);
-    }, Qt::QueuedConnection);
+    shards_.at(shardIndex)->shard->queryText(key, requestId, cmd, timeoutMs);
 }
 
 void IoEngine::shutdown()
@@ -149,20 +125,12 @@ void IoEngine::shutdown()
         return;
     stopped_ = true;
     for (ShardSlot* slot : shards_) {
-        if (slot->shard != nullptr && slot->thread != nullptr && slot->thread->isRunning()) {
-            QMetaObject::invokeMethod(slot->shard, [shard = slot->shard] { shard->shutdown(); },
-                                      Qt::BlockingQueuedConnection);
-        }
+        if (slot->shard != nullptr)
+            slot->shard->shutdown();
     }
     for (ShardSlot* slot : shards_) {
-        if (slot->thread != nullptr) {
-            slot->thread->quit();
-            slot->thread->wait(3000);
-            delete slot->shard;
-            slot->shard = nullptr;
-            delete slot->thread;
-            slot->thread = nullptr;
-        }
+        delete slot->shard;
+        slot->shard = nullptr;
         delete slot;
     }
     shards_.clear();

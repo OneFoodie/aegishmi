@@ -246,6 +246,8 @@ add_library(aegis_core STATIC
     src/engine/handlers/mqtt_handler.h
     src/engine/handlers/eip_handler.cpp
     src/engine/handlers/eip_handler.h
+    src/engine/iocp_transport.cpp
+    src/engine/iocp_transport.h
     src/engine/io_shard.cpp
     src/engine/io_shard.h
     src/engine/io_engine.cpp
@@ -268,7 +270,7 @@ target_link_libraries(aegis_core PUBLIC Qt6::Core Qt6::Network Qt6::SerialPort Q
 
 # 实时控制线程用 timeBeginPeriod(1) 把 Windows 定时器精度提到 1ms（winmm 提供）。
 if(WIN32)
-    target_link_libraries(aegis_core PUBLIC winmm)
+    target_link_libraries(aegis_core PUBLIC winmm ws2_32)
 endif()
 
 # 程序版本号：由 project(... VERSION) 统一生成，界面/版本检测共用同一来源。

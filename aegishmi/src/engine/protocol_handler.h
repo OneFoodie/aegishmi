@@ -13,8 +13,6 @@
 #include <functional>
 #include <memory>
 
-class QTcpSocket;
-
 namespace aegis::engine {
 
 class SampleQueue;
@@ -31,11 +29,12 @@ struct LinkContext {
     service::LinkSpec spec;
     std::shared_ptr<const core::DeviceConfig> config;
     std::shared_ptr<LinkRuntime> runtime;
-    QTcpSocket* socket = nullptr;
     SampleQueue* queue = nullptr;
     CommandBroker* broker = nullptr;
     qint64 lastDataMs = 0;
     quint16 nextSeq = 1;
+    bool transportConnected = false;
+    std::function<void(const QByteArray&)> send; // 由分片传输层注入（IOCP 异步写）
     std::function<void(const QString&)> log;
 
     int channelCount() const
