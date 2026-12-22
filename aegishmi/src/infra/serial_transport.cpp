@@ -1,6 +1,7 @@
 #include "infra/serial_transport.h"
 
 #include <QSerialPort> // QSerialPort：Qt 提供的跨平台串口类
+#include <QTimer>
 
 namespace aegis::infra {
 
@@ -61,6 +62,16 @@ void SerialTransport::open(const QString& portName, int baudRate)
     // open 成功返回 true；失败时用 errorString() 给出原因（端口被占用/不存在等）。
     if (port_->open(QIODevice::ReadWrite)) {
         emit opened();
+        // 对端可能在本端打开前就已经在发送（例如虚拟串口对端先启动、或断线重连），
+        // 此时串口里已有存量字节。部分驱动不会为存量数据再触发 readyRead，
+        // 打开后主动排空一次，避免上层心跳一直收不到入站数据而反复超时重连。
+        QTimer::singleShot(0, this, [this] {
+            if (port_ == nullptr || !port_->isOpen())
+                return;
+            const QByteArray pending = port_->readAll();
+            if (!pending.isEmpty())
+                emit bytesReceived(pending);
+        });
     } else {
         emit failed(port_->errorString());
     }
