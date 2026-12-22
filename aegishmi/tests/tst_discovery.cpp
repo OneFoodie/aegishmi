@@ -14,8 +14,8 @@
 
 #include "protocol/eip_identity.h"
 #include "protocol/mqtt_packet.h"
-#include "service/device_manager.h"
-#include "service/discovery_service.h"
+#include "service/device/device_manager.h"
+#include "service/discovery/discovery_service.h"
 
 using namespace aegis;
 

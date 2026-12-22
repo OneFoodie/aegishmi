@@ -24,9 +24,15 @@
 
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QComboBox>
 #include <QDialog>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QLineEdit>
 #include <QPushButton>
+#include <QTableWidget>
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -80,6 +86,7 @@ class TstUiSmoke : public QObject {
 
 private slots:
     void clicksAllButtons();
+    void showsDualLinkDevice();
 };
 
 void TstUiSmoke::clicksAllButtons()
@@ -277,6 +284,135 @@ void TstUiSmoke::clicksAllButtons()
              qPrintable(QStringLiteral("实际点击的按钮数量过少（%1），覆盖不足：%2")
                             .arg(totalClicked)
                             .arg(coverage.join(QStringLiteral("，")))));
+}
+
+// 双链路设备（TCP 主链路 + 串口辅助链路）在界面中的展示与切换。
+void TstUiSmoke::showsDualLinkDevice()
+{
+    ui::applyTheme(*qApp);
+
+    QTemporaryDir dataDir;
+    QVERIFY(dataDir.isValid());
+
+    // 两个清单放在同一目录：设备清单下拉应同时枚举，并可运行时切换。
+    const QString dualPath = dataDir.filePath(QStringLiteral("fleet_dual.json"));
+    const QString singlePath = dataDir.filePath(QStringLiteral("fleet_single.json"));
+    {
+        QFile file(dualPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(R"({
+          "devices": [{
+            "id": "dev_dual",
+            "name": "TCP+串口双链路设备",
+            "links": [
+              {"id": "main", "role": "main", "protocol": "custom",
+               "host": "127.0.0.1", "port": 29527, "autoConnect": false},
+              {"id": "aux", "role": "aux", "protocol": "customSerial",
+               "host": "COM10", "baudRate": 115200, "autoConnect": false}
+            ]
+          }]
+        })");
+    }
+    {
+        QFile file(singlePath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(R"({
+          "devices": [{
+            "id": "dev_single",
+            "name": "单链路设备",
+            "protocol": "custom",
+            "host": "127.0.0.1",
+            "port": 29528,
+            "autoConnect": false
+          }]
+        })");
+    }
+
+    storage::SystemRepository repository;
+    QString error;
+    QVERIFY2(repository.open(dataDir.filePath(QStringLiteral("aegis.db")), &error),
+             qPrintable(error));
+    security::AuthService auth(&repository);
+    QVERIFY2(auth.seedDefaults(&error), qPrintable(error));
+    QVERIFY2(auth.login(QStringLiteral("admin"), QStringLiteral("admin123"), &error),
+             qPrintable(error));
+
+    qputenv("AEGIS_FLEET_CONFIG", QDir::toNativeSeparators(dualPath).toUtf8());
+    ui::MainWindow window(&auth, &repository);
+    qunsetenv("AEGIS_FLEET_CONFIG");
+    window.resize(1280, 800);
+    window.show();
+    pumpEvents(100);
+
+    auto* fleetCombo = window.findChild<QComboBox*>(QStringLiteral("fleetCombo"));
+    auto* linkCombo = window.findChild<QComboBox*>(QStringLiteral("linkCombo"));
+    auto* linkHealth = window.findChild<QTableWidget*>(QStringLiteral("linkHealthTable"));
+    auto* protocolCombo = window.findChild<QComboBox*>(QStringLiteral("protocolCombo"));
+    auto* hostEdit = window.findChild<QLineEdit*>(QStringLiteral("hostEdit"));
+    auto* baudCombo = window.findChild<QComboBox*>(QStringLiteral("baudCombo"));
+    QVERIFY(fleetCombo != nullptr);
+    QVERIFY(linkCombo != nullptr);
+    QVERIFY(linkHealth != nullptr);
+    QVERIFY(protocolCombo != nullptr);
+    QVERIFY(hostEdit != nullptr);
+    QVERIFY(baudCombo != nullptr);
+
+    // 设备清单下拉同时列出同目录清单，当前选中双链路清单。
+    QVERIFY(fleetCombo->count() >= 2);
+    QCOMPARE(QFileInfo(fleetCombo->currentData().toString()).absoluteFilePath(),
+             QFileInfo(dualPath).absoluteFilePath());
+    QVERIFY2(fleetCombo->currentText().contains(QStringLiteral("2 链路")),
+             qPrintable(fleetCombo->currentText()));
+
+    // 链路下拉展示主/辅两条链路及各自地址。
+    QCOMPARE(linkCombo->count(), 2);
+    QCOMPARE(linkCombo->itemData(0).toString(), QStringLiteral("main"));
+    QCOMPARE(linkCombo->itemData(1).toString(), QStringLiteral("aux"));
+    QVERIFY2(linkCombo->itemText(0).contains(QStringLiteral("主链路")),
+             qPrintable(linkCombo->itemText(0)));
+    QVERIFY2(linkCombo->itemText(0).contains(QStringLiteral("29527")),
+             qPrintable(linkCombo->itemText(0)));
+    QVERIFY2(linkCombo->itemText(1).contains(QStringLiteral("辅助链路")),
+             qPrintable(linkCombo->itemText(1)));
+    QVERIFY2(linkCombo->itemText(1).contains(QStringLiteral("COM10")),
+             qPrintable(linkCombo->itemText(1)));
+    QVERIFY2(linkCombo->itemText(1).contains(QStringLiteral("115200")),
+             qPrintable(linkCombo->itemText(1)));
+
+    // 链路健康表同时显示两条链路及协议/地址。
+    QCOMPARE(linkHealth->rowCount(), 2);
+    QVERIFY(linkHealth->item(0, 0) != nullptr);
+    QVERIFY(linkHealth->item(0, 1) != nullptr);
+    QVERIFY(linkHealth->item(1, 0) != nullptr);
+    QVERIFY(linkHealth->item(1, 1) != nullptr);
+    QVERIFY2(linkHealth->item(0, 0)->text().contains(QStringLiteral("main")),
+             qPrintable(linkHealth->item(0, 0)->text()));
+    QVERIFY2(linkHealth->item(0, 1)->text().contains(QStringLiteral("custom")),
+             qPrintable(linkHealth->item(0, 1)->text()));
+    QVERIFY2(linkHealth->item(1, 0)->text().contains(QStringLiteral("aux")),
+             qPrintable(linkHealth->item(1, 0)->text()));
+    QVERIFY2(linkHealth->item(1, 1)->text().contains(QStringLiteral("customSerial")),
+             qPrintable(linkHealth->item(1, 1)->text()));
+    QVERIFY2(linkHealth->item(1, 1)->text().contains(QStringLiteral("COM10")),
+             qPrintable(linkHealth->item(1, 1)->text()));
+
+    // 切换到辅助链路：表单回显自定义串口协议与串口参数。
+    linkCombo->setCurrentIndex(1);
+    pumpEvents(30);
+    QCOMPARE(protocolCombo->currentData().toInt(), 11);
+    QCOMPARE(hostEdit->text(), QStringLiteral("COM10"));
+    QCOMPARE(baudCombo->currentText(), QStringLiteral("115200"));
+
+    // 运行时切换设备清单：从双链路切到单链路，界面同步刷新。
+    const int singleIndex = fleetCombo->findData(QFileInfo(singlePath).absoluteFilePath());
+    QVERIFY2(singleIndex >= 0, qPrintable(fleetCombo->currentText()));
+    fleetCombo->setCurrentIndex(singleIndex);
+    pumpEvents(50);
+    QCOMPARE(linkCombo->count(), 1);
+    QCOMPARE(linkCombo->itemData(0).toString(), QStringLiteral("main"));
+    QCOMPARE(linkHealth->rowCount(), 1);
+    QCOMPARE(QFileInfo(fleetCombo->currentData().toString()).absoluteFilePath(),
+             QFileInfo(singlePath).absoluteFilePath());
 }
 
 int main(int argc, char* argv[])

@@ -1,7 +1,7 @@
 #include "ui/probe_page.h"
 
 #include "security/auth_service.h"
-#include "service/device_service.h"
+#include "service/device/device_service.h"
 #include "protocol/probe_contract.h"
 #include "ui/wafer_map_view.h"
 

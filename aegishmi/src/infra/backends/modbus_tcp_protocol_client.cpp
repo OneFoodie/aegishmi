@@ -1,6 +1,6 @@
 #include "infra/backends/modbus_tcp_protocol_client.h"
 
-#include "service/discovery_service.h" // DiscoveryTarget / DiscoveryResult
+#include "service/discovery/discovery_service.h" // DiscoveryTarget / DiscoveryResult
 
 // 第三方库头文件只允许出现在本适配层，且不修改上游源码。
 #include <modbus-tcp.h>

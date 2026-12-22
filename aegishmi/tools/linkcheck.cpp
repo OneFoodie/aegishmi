@@ -18,8 +18,8 @@
 #include <cstdio>
 #include <thread>
 
-#include "service/device_manager.h"
-#include "service/device_service.h"
+#include "service/device/device_manager.h"
+#include "service/device/device_service.h"
 #include "test/test_engine.h"
 
 using namespace aegis;
@@ -146,6 +146,7 @@ int main(int argc, char* argv[])
     // 必须放到工作线程：应答通过队列投递到主线程，主线程阻塞等待会死锁。
     struct RoundTrip {
         QString device;
+        QString link;
         QString version;
         int ackStatus = -1;
         bool versionOk = false;
@@ -158,21 +159,23 @@ int main(int argc, char* argv[])
     std::atomic<bool> done{false};
     std::thread worker([&] {
         for (const QString& id : deviceIds) {
-            RoundTrip trip;
-            trip.device = id;
             const QStringList links = manager.linkIds(id);
-            service::DeviceService* svc =
-                links.isEmpty() ? nullptr : manager.link(id, links.first());
-            if (svc != nullptr) {
-                QString qerr;
-                trip.versionOk = svc->queryText(QString(), 2000, &trip.version, &qerr);
-                quint8 status = 0xFF;
-                trip.ackOk = svc->sendCommand(test::DeviceCommand::SetVout, 0, 5000, 2000,
-                                              status);
-                trip.ackStatus = static_cast<int>(status);
-                trip.ackOk = trip.ackOk && status == 0;
+            for (const QString& linkId : links) {
+                RoundTrip trip;
+                trip.device = id;
+                trip.link = linkId;
+                service::DeviceService* svc = manager.link(id, linkId);
+                if (svc != nullptr) {
+                    QString qerr;
+                    trip.versionOk = svc->queryText(QString(), 2000, &trip.version, &qerr);
+                    quint8 status = 0xFF;
+                    trip.ackOk = svc->sendCommand(test::DeviceCommand::SetVout, 0, 5000, 2000,
+                                                  status);
+                    trip.ackStatus = static_cast<int>(status);
+                    trip.ackOk = trip.ackOk && status == 0;
+                }
+                trips.append(trip);
             }
-            trips.append(trip);
         }
         done.store(true);
     });
@@ -181,17 +184,18 @@ int main(int argc, char* argv[])
     worker.join();
 
     int roundTripFailed = 0;
-    std::printf("%-10s %-28s %-8s\n", "device", "version(rx)", "set(rx)");
+    std::printf("%-10s %-8s %-28s %-8s\n", "device", "link", "version(rx)", "set(rx)");
     for (const RoundTrip& trip : trips) {
         const bool ok = trip.versionOk && trip.ackOk;
         if (!ok)
             ++roundTripFailed;
-        std::printf("%-10s %-28s %-8s\n",
+        std::printf("%-10s %-8s %-28s %-8s\n",
                     trip.device.toLocal8Bit().constData(),
+                    trip.link.toLocal8Bit().constData(),
                     trip.versionOk ? trip.version.toLocal8Bit().constData() : "(timeout)",
                     trip.ackOk ? "ack=0" : "FAIL");
     }
-    std::printf("roundtrip: %d device(s), %d failed -> %s\n",
+    std::printf("roundtrip: %d link(s), %d failed -> %s\n",
                 trips.size(), roundTripFailed,
                 roundTripFailed == 0 ? "PASS" : "FAIL");
 

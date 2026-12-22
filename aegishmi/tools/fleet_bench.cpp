@@ -11,9 +11,9 @@
 // =============================================================================
 #include "core/device_config.h"
 #include "core/fleet_layout.h"
-#include "engine/engine_facade.h"
-#include "service/device_manager.h"
-#include "service/device_service.h"
+#include "engine/facade/engine_facade.h"
+#include "service/device/device_manager.h"
+#include "service/device/device_service.h"
 
 #include <QCoreApplication>
 #include <QDateTime>

@@ -1,6 +1,6 @@
 #pragma once // 头文件保护
 
-#include "service/device_summary.h"
+#include "service/device/device_summary.h"
 #include "storage/test_repository.h" // SummaryRow
 
 #include <QObject>

@@ -1,0 +1,13 @@
+{
+  "devices": [
+    {
+      "id": "dev_serial_1",
+      "name": "虚拟串口设备",
+      "protocol": "customSerial",
+      "host": "COM10",
+      "baudRate": 115200,
+      "autoConnect": true,
+      "config": "active_serial.json"
+    }
+  ]
+}

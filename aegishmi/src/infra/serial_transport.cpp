@@ -6,8 +6,25 @@ namespace aegis::infra {
 
 SerialTransport::SerialTransport(QObject* parent)
     : QObject(parent)
-    , port_(new QSerialPort(this)) // 父对象为 this，自动随本对象销毁
 {
+}
+
+SerialTransport::~SerialTransport()
+{
+    // 析构前主动关闭，避免串口句柄泄漏（Windows 下会导致下次无法打开同一端口）。
+    if (port_ != nullptr && port_->isOpen())
+        port_->close();
+}
+
+void SerialTransport::ensurePort()
+{
+    if (port_ != nullptr)
+        return;
+
+    // 必须在使用该对象的通信线程中创建 QSerialPort，
+    // 否则 Windows 串口内部事件通知器会绑定到构造线程，readyRead 无法送达。
+    port_ = new QSerialPort(this);
+
     // 串口有数据可读：一次性取走缓冲区内容并发给上层解码。
     connect(port_, &QSerialPort::readyRead, this, [this] {
         const QByteArray data = port_->readAll();
@@ -23,15 +40,13 @@ SerialTransport::SerialTransport(QObject* parent)
     });
 }
 
-SerialTransport::~SerialTransport()
-{
-    // 析构前主动关闭，避免串口句柄泄漏（Windows 下会导致下次无法打开同一端口）。
-    if (port_->isOpen())
-        port_->close();
-}
-
 void SerialTransport::open(const QString& portName, int baudRate)
 {
+    if (port_ == nullptr) {
+        // 兼容在调用线程直接 open 的场景（通常是对象所属线程）。
+        ensurePort();
+    }
+
     // 若已打开，先关闭再重新配置。
     if (port_->isOpen())
         port_->close();
@@ -53,10 +68,22 @@ void SerialTransport::open(const QString& portName, int baudRate)
 
 void SerialTransport::close()
 {
-    if (!port_->isOpen())
+    if (port_ == nullptr || !port_->isOpen())
         return;
     port_->close();
     emit closed();
+}
+
+void SerialTransport::send(const QByteArray& data)
+{
+    if (data.isEmpty())
+        return;
+    if (port_ == nullptr || !port_->isOpen()) {
+        emit failed(QStringLiteral("串口未打开"));
+        return;
+    }
+    if (port_->write(data) < 0)
+        emit failed(port_->errorString());
 }
 
 } // namespace aegis::infra

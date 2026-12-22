@@ -1,6 +1,6 @@
 #include "ui/alarm_page.h"
 
-#include "service/alarm_monitor.h"
+#include "service/alarm/alarm_monitor.h"
 #include "ui/theme.h"
 
 #include "security/auth_service.h"

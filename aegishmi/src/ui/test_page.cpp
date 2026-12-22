@@ -1,11 +1,11 @@
 #include "ui/test_page.h"
 
-#include "service/bom_verifier.h"   // 工位侧物料防错（扫码 + BOM 只读查询）
-#include "service/mes_station_checker.h" // MES 过站/工单校验
+#include "service/mes/bom_verifier.h"   // 工位侧物料防错（扫码 + BOM 只读查询）
+#include "service/mes/mes_station_checker.h" // MES 过站/工单校验
 #include <QEventLoop>
 #include <QTimer>
-#include "service/device_manager.h" // 多链路路由（testDevice）
-#include "service/device_service.h" // 设备服务（ITestDevice 的生产实现）
+#include "service/device/device_manager.h" // 多链路路由（testDevice）
+#include "service/device/device_service.h" // 设备服务（ITestDevice 的生产实现）
 #include "quality/spc.h"            // Cpk 联动停线
 #include "security/auth_service.h"  // 操作审计
 #include "storage/test_repository.h" // 运行结果落库

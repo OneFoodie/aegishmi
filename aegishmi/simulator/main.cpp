@@ -2,6 +2,7 @@
 #include <QHash>
 #include <QHostAddress>
 #include <QList>
+#include <QSerialPort>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
@@ -9,6 +10,7 @@
 
 #include <algorithm> // std::clamp
 #include <cmath>
+#include <functional>
 #include <random>
 #include <vector>
 
@@ -108,7 +110,9 @@ public:
         mqttPort_ = mqttPort;
         eipPort_ = eipPort;
 
-        const bool customOk = server_.listen(QHostAddress::Any, port);
+        bool customOk = true;
+        if (port != 0)
+            customOk = server_.listen(QHostAddress::Any, port);
         if (modbusPort_ != 0) {
             if (modbusServer_.listen(QHostAddress::Any, modbusPort_))
                 qInfo("Modbus TCP 服务已启动: 0.0.0.0:%d", modbusPort_);
@@ -145,8 +149,45 @@ public:
         return customOk;
     }
 
+    // 串口自定义协议模式：打开指定串口，收到请求帧时应答，并周期发送 DATA 帧。
+    bool startSerial(const QString& portName, int baudRate)
+    {
+        serial_.setPortName(portName);
+        serial_.setBaudRate(baudRate);
+        serial_.setDataBits(QSerialPort::Data8);
+        serial_.setParity(QSerialPort::NoParity);
+        serial_.setStopBits(QSerialPort::OneStop);
+        serial_.setFlowControl(QSerialPort::NoFlowControl);
+        if (!serial_.open(QIODevice::ReadWrite)) {
+            qCritical("串口 %s 打开失败: %s", qPrintable(portName),
+                      qPrintable(serial_.errorString()));
+            return false;
+        }
+        serialMode_ = true;
+        connect(&serial_, &QSerialPort::readyRead, this, [this] {
+            const QByteArray data = serial_.readAll();
+            if (data.isEmpty())
+                return;
+            serialCodec_.feed(reinterpret_cast<const std::uint8_t*>(data.constData()),
+                              static_cast<std::size_t>(data.size()),
+                              [this](const Frame& frame) {
+                                  handleProtocolFrame(frame, [this](FrameType type,
+                                                                    std::uint16_t seq,
+                                                                    const std::vector<std::uint8_t>& payload) {
+                                      writeSerialFrame(type, seq, payload);
+                                  });
+                              });
+        });
+        if (!timer_.isActive())
+            timer_.start();
+        qInfo("DeviceSimulator 串口模式已启动: %s @ %d bps", qPrintable(portName), baudRate);
+        return true;
+    }
+
     ~DeviceSimulator() override
     {
+        if (serial_.isOpen())
+            serial_.close();
 #ifdef AEGIS_HAS_OPCUA
         uaTimer_.stop();
         if (uaServer_ != nullptr) {
@@ -179,75 +220,12 @@ private slots:
                 codec->feed(reinterpret_cast<const std::uint8_t*>(data.constData()),
                             static_cast<std::size_t>(data.size()),
                             [this, socket](const Frame& frame) {
-                                // 心跳：回一个成功应答，用于检查链路。
-                                if (frame.type == FrameType::Ping) {
-                                    AckPayload ack;
-                                    ack.command = 0x00;
-                                    ack.status = 0;
-                                    ack.measured = 0;
-                                    writeFrame(socket, FrameType::Ack, frame.seq,
-                                               encodeAckPayload(ack));
-                                    return;
-                                }
-
-                                if (frame.type != FrameType::Command)
-                                    return;
-
-                                // 命令帧：解析后修改模拟器设定值，再回 Ack。
-                                CommandPayload command;
-                                if (!decodeCommandPayload(frame.payload, command))
-                                    return;
-
-                                AckPayload ack;
-                                ack.command = static_cast<std::uint8_t>(command.command);
-                                ack.status = 0;
-                                ack.measured = 0;
-
-                                switch (command.command) {
-                                case CommandId::SetVout:
-                                    // 合理范围 0~15000 mV，越界返回状态 1。
-                                    if (command.value < 0 || command.value > 15000)
-                                        ack.status = 1;
-                                    else
-                                        voutMv_ = command.value;
-                                    break;
-
-                                case CommandId::SetIout:
-                                    // 合理范围 0~5000 mA。
-                                    if (command.value < 0 || command.value > 5000)
-                                        ack.status = 1;
-                                    else
-                                        ioutMa_ = command.value;
-                                    break;
-
-                                case CommandId::ReadMeasure:
-                                    ack.measured = readChannel(command.channel);
-                                    break;
-
-                                case CommandId::Reset:
-                                    voutMv_ = 5000;
-                                    ioutMa_ = 1000;
-                                    break;
-
-                                case CommandId::ReadVersion: {
-                                    // 版本号以 Info 帧回同一序号，文本与 SCPI 的 *IDN? 保持一致。
-                                    const QByteArray text =
-                                        QByteArrayLiteral("AegisSim,DMM,0001,1.0");
-                                    const std::vector<std::uint8_t> payload(
-                                        text.begin(), text.end());
-                                    writeFrame(socket, FrameType::Info, frame.seq, payload);
-                                    qInfo("读取版本 -> %s", text.constData());
-                                    return;
-                                }
-                                }
-
-                                writeFrame(socket, FrameType::Ack, frame.seq,
-                                           encodeAckPayload(ack));
-                                qInfo("命令 cmd=%d ch=%d value=%d -> status=%d",
-                                      static_cast<int>(command.command),
-                                      static_cast<int>(command.channel),
-                                      static_cast<int>(command.value),
-                                      static_cast<int>(ack.status));
+                                handleProtocolFrame(
+                                    frame,
+                                    [this, socket](FrameType type, std::uint16_t seq,
+                                                   const std::vector<std::uint8_t>& payload) {
+                                        writeFrame(socket, type, seq, payload);
+                                    });
                             });
             });
 
@@ -280,12 +258,16 @@ private slots:
         // disconnected 信号，若不清理会让"在线客户端"一直显示旧值。
         pruneDisconnectedClients();
 
-        // interleaved：交叠排列的采样值，长度 = 100 点 × 通道数。
+        // 每个 tick 产生的点数按配置采样率计算：
+        // 10kHz @10ms -> 100 点；100Hz @10ms -> 1 点，便于低波特率串口承载。
+        const int pointsPerTick =
+            std::max(1, sampleRateHz_ * kTickMs / 1000);
+        // interleaved：交叠排列的采样值，长度 = pointsPerTick × 通道数。
         const int channels = channelCount_;
         std::vector<std::int16_t> interleaved;
-        interleaved.reserve(static_cast<std::size_t>(kSamplesPerTick) * channels);
+        interleaved.reserve(static_cast<std::size_t>(pointsPerTick) * channels);
 
-        for (int i = 0; i < kSamplesPerTick; ++i) {
+        for (int i = 0; i < pointsPerTick; ++i) {
             // elapsedSec_ 是本批数据的起始时间，i/采样率 是批内偏移。
             const double t = elapsedSec_ + static_cast<double>(i) / sampleRateHz_;
 
@@ -312,7 +294,7 @@ private slots:
         frame.payload = encodeDataPayload(static_cast<std::uint32_t>(elapsedSec_ * 1000.0),
                                           interleaved.data(), interleaved.size());
 
-        // 编码一次，广播给所有客户端（编码结果与具体连接无关，可复用）。
+        // 编码一次，广播给所有 TCP 客户端；串口模式写入对端串口。
         const auto bytes = FrameCodec::encode(frame);
         for (auto* socket : clients_) {
             if (socket->state() == QAbstractSocket::ConnectedState) {
@@ -320,9 +302,13 @@ private slots:
                               static_cast<qint64>(bytes.size()));
             }
         }
+        if (serialMode_ && serial_.isOpen()) {
+            serial_.write(reinterpret_cast<const char*>(bytes.data()),
+                          static_cast<qint64>(bytes.size()));
+        }
 
-        // 推进本批数据的时间起点：100 个点 / 采样率。
-        elapsedSec_ += static_cast<double>(kSamplesPerTick) / sampleRateHz_;
+        // 推进本批数据的时间起点：本 tick 点数 / 采样率。
+        elapsedSec_ += static_cast<double>(pointsPerTick) / sampleRateHz_;
 
 #ifdef AEGIS_HAS_OPCUA
         updateOpcUa();
@@ -749,6 +735,93 @@ private:
         }
     }
 
+    using FrameReply = std::function<void(FrameType, std::uint16_t,
+                                          const std::vector<std::uint8_t>&)>;
+
+    // 处理一条协议帧（Ping / Command / ReadVersion）；TCP 与串口共用。
+    void handleProtocolFrame(const Frame& frame, const FrameReply& reply)
+    {
+        // 心跳：回一个成功应答，用于检查链路。
+        if (frame.type == FrameType::Ping) {
+            AckPayload ack;
+            ack.command = 0x00;
+            ack.status = 0;
+            ack.measured = 0;
+            reply(FrameType::Ack, frame.seq, encodeAckPayload(ack));
+            return;
+        }
+
+        if (frame.type != FrameType::Command)
+            return;
+
+        // 命令帧：解析后修改模拟器设定值，再回 Ack。
+        CommandPayload command;
+        if (!decodeCommandPayload(frame.payload, command))
+            return;
+
+        AckPayload ack;
+        ack.command = static_cast<std::uint8_t>(command.command);
+        ack.status = 0;
+        ack.measured = 0;
+
+        switch (command.command) {
+        case CommandId::SetVout:
+            // 合理范围 0~15000 mV，越界返回状态 1。
+            if (command.value < 0 || command.value > 15000)
+                ack.status = 1;
+            else
+                voutMv_ = command.value;
+            break;
+
+        case CommandId::SetIout:
+            // 合理范围 0~5000 mA。
+            if (command.value < 0 || command.value > 5000)
+                ack.status = 1;
+            else
+                ioutMa_ = command.value;
+            break;
+
+        case CommandId::ReadMeasure:
+            ack.measured = readChannel(command.channel);
+            break;
+
+        case CommandId::Reset:
+            voutMv_ = 5000;
+            ioutMa_ = 1000;
+            break;
+
+        case CommandId::ReadVersion: {
+            // 版本号以 Info 帧回同一序号，文本与 SCPI 的 *IDN? 保持一致。
+            const QByteArray text = QByteArrayLiteral("AegisSim,DMM,0001,1.0");
+            const std::vector<std::uint8_t> payload(text.begin(), text.end());
+            reply(FrameType::Info, frame.seq, payload);
+            qInfo("读取版本 -> %s", text.constData());
+            return;
+        }
+        }
+
+        reply(FrameType::Ack, frame.seq, encodeAckPayload(ack));
+        qInfo("命令 cmd=%d ch=%d value=%d -> status=%d",
+              static_cast<int>(command.command),
+              static_cast<int>(command.channel),
+              static_cast<int>(command.value),
+              static_cast<int>(ack.status));
+    }
+
+    void writeSerialFrame(FrameType type, std::uint16_t seq,
+                          const std::vector<std::uint8_t>& payload)
+    {
+        if (!serialMode_ || !serial_.isOpen())
+            return;
+        Frame frame;
+        frame.type = type;
+        frame.seq = seq;
+        frame.payload = payload;
+        const auto bytes = FrameCodec::encode(frame);
+        serial_.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<qint64>(bytes.size()));
+    }
+
     // 统一发送一个帧：所有应答都走这里，避免重复代码。
     void writeFrame(QTcpSocket* socket, FrameType type, std::uint16_t seq,
                     const std::vector<std::uint8_t>& payload)    {
@@ -787,6 +860,9 @@ private:
     quint16 eipPort_ = 0;              // 0 表示不启用 EtherNet/IP
 
     QTcpServer server_;                  // 自定义协议监听器
+    QSerialPort serial_;                 // 串口自定义协议模式
+    FrameCodec serialCodec_;             // 串口接收解码器
+    bool serialMode_ = false;            // true：数据与应答走串口
     QTcpServer modbusServer_;            // Modbus TCP 监听器
     QHash<QTcpSocket*, QByteArray> modbusBuffers_; // Modbus 连接的接收缓冲
     QTcpServer scpiServer_;              // SCPI 监听器
@@ -834,6 +910,8 @@ int main(int argc, char* argv[])
     quint16 fleetBasePort = 10000; // 集群起始端口（10000-10999）
     int fleetShards = 0;     // 0 = 按 CPU 核数推导
     QString configPath;
+    QString serialPort;      // 非空：启用串口自定义协议模式（如 COM11）
+    int serialBaud = 115200;
     // SECS 异常注入：用于验证上位机的失败、重连与报警路径。
     int faultHcack = -1;
     int faultAckc7 = -1;
@@ -872,6 +950,10 @@ int main(int argc, char* argv[])
             fleetShards = nextValue().toInt();
         else if (arg == QLatin1String("--config"))
             configPath = nextValue();
+        else if (arg == QLatin1String("--serial-port"))
+            serialPort = nextValue();
+        else if (arg == QLatin1String("--baud"))
+            serialBaud = nextValue().toInt();
         else if (arg == QLatin1String("--fault-hcack"))
             faultHcack = nextValue().toInt();
         else if (arg == QLatin1String("--fault-ackc7"))
@@ -897,13 +979,32 @@ int main(int argc, char* argv[])
     }
 
     DeviceSimulator simulator(config);
+    if (!serialPort.isEmpty()) {
+        // 串口模式只启动自定义串口协议，避免同时占用其它默认端口。
+        port = 0;
+        modbusPort = 0;
+        opcuaPort = 0;
+        scpiPort = 0;
+        mqttPort = 0;
+        eipPort = 0;
+        hsmsPort = 0;
+        fleetCount = 0;
+    }
     if (!simulator.start(port, modbusPort, opcuaPort, scpiPort, mqttPort, eipPort)) {
         qCritical("端口 %d 监听失败", port);
         return 1; // 非 0 退出码表示异常结束
     }
+    if (!serialPort.isEmpty() && !simulator.startSerial(serialPort, serialBaud))
+        return 1;
 
-    qInfo("DeviceSimulator 已启动: 0.0.0.0:%d, %d 通道 @ %d Hz", port,
-          config.channelCount, config.sampleRateHz);
+    if (serialPort.isEmpty()) {
+        qInfo("DeviceSimulator 已启动: 0.0.0.0:%d, %d 通道 @ %d Hz", port,
+              config.channelCount, config.sampleRateHz);
+    } else {
+        qInfo("DeviceSimulator 已启动（串口模式）: %s @ %d bps, %d 通道 @ %d Hz",
+              qPrintable(serialPort), serialBaud, config.channelCount,
+              config.sampleRateHz);
+    }
 
     // 1000 台虚拟设备：仅回环地址，端口段 10000-10999，统一走自定义帧协议。
     // 上位机扫描该端口段即可发现全部设备（序列号 SN0001..SN1000 唯一）。

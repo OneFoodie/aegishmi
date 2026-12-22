@@ -19,7 +19,7 @@
 #include <thread>
 
 #include "core/device_config.h"
-#include "engine/engine_facade.h"
+#include "engine/facade/engine_facade.h"
 #include "protocol/frame.h"
 #include "protocol/frame_codec.h"
 #include "protocol/modbus.h"

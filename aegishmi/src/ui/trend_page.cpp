@@ -1,7 +1,7 @@
 #include "ui/trend_page.h"
 
 #include "protocol/frame.h" // kMaxChannels
-#include "service/device_manager.h"
+#include "service/device/device_manager.h"
 #include "storage/test_repository.h"
 #include "ui/trend_view.h"
 

@@ -65,10 +65,18 @@ foreach ($fallback in @('C:\Qt\Tools\mingw1510_64\bin', 'C:\Qt\Tools\mingw1310_6
     if (Test-Path $fallback) { $env:PATH = "$fallback;$env:PATH" }
 }
 
+# 过滤已退出但进程句柄仍被父进程持有的僵尸进程（Get-Process 仍可能返回 HasExited=True 的条目）。
+function Get-ActiveProcess {
+    param([string]$Name)
+    Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object {
+        try { -not $_.HasExited } catch { $true }
+    }
+}
+
 # ---- 停止模式 ----
 if ($Stop) {
-    Get-Process aegis_hmi -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Get-Process aegis_sim -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-ActiveProcess 'aegis_hmi' | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-ActiveProcess 'aegis_sim' | Stop-Process -Force -ErrorAction SilentlyContinue
     Write-Host "已停止 aegis_hmi / aegis_sim。" -ForegroundColor Yellow
     exit 0
 }
@@ -103,8 +111,8 @@ if ($devices.Count -eq 0) {
 }
 
 # ---- 启动模拟器（已有进程且清单端口全部就绪才复用，避免误复用其它拓扑）----
-$existing = Get-Process aegis_sim -ErrorAction SilentlyContinue
-if ($null -ne $existing) {
+$existing = @(Get-ActiveProcess 'aegis_sim')
+if ($existing.Count -gt 0) {
     $notReady = @($devices | ForEach-Object { [int]$_.port } | Where-Object { -not (Test-LocalPort $_) })
     if ($notReady.Count -gt 0) {
         Write-Error "检测到已有 aegis_sim 进程，但清单端口未全部就绪（$($notReady -join ', ')），请先执行：pwsh scripts\start_demo10.ps1 -Stop"
@@ -161,13 +169,20 @@ if (-not $NoHmi) {
     if (-not (Test-Path $hmiExe)) {
         Write-Warning "未找到 $hmiExe，跳过 HMI 启动。"
     }
-    elseif ($null -ne (Get-Process aegis_hmi -ErrorAction SilentlyContinue)) {
+    elseif (@(Get-ActiveProcess 'aegis_hmi').Count -gt 0) {
         Write-Host "检测到 aegis_hmi 已在运行。" -ForegroundColor Yellow
     }
     else {
         $env:AEGIS_FLEET_CONFIG = (Resolve-Path $Fleet).Path
         $hmiProcess = Start-Process -FilePath $hmiExe -WorkingDirectory $root -PassThru
-        Write-Host "已启动上位机（PID $($hmiProcess.Id)）。" -ForegroundColor Green
+        Start-Sleep -Milliseconds 600
+        if ($hmiProcess.HasExited) {
+            Write-Warning "上位机启动后立即退出（退出码 $($hmiProcess.ExitCode)），请检查 Qt/MinGW PATH 或依赖 DLL。"
+            $hmiProcess = $null
+        }
+        else {
+            Write-Host "已启动上位机（PID $($hmiProcess.Id)）。" -ForegroundColor Green
+        }
     }
 }
 

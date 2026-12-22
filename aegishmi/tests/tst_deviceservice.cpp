@@ -21,9 +21,9 @@
 #include "protocol/frame.h"
 #include "protocol/frame_codec.h"
 #include "protocol/modbus.h"
-#include "service/alarm_monitor.h"
-#include "service/device_service.h"
-#include "service/device_manager.h"
+#include "service/alarm/alarm_monitor.h"
+#include "service/device/device_service.h"
+#include "service/device/device_manager.h"
 #include "storage/system_repository.h"
 #include "test/test_engine.h"
 
@@ -339,6 +339,8 @@ private slots:
     void managerSupportsTwoLinks();
     void managerLinkHealthAndSamplingRoute();
     void loadsFleetWithLinksAndLegacy();
+    void loadsCustomSerialAsLegacy();
+    void switchesCustomTcpAndSerialLink();
     void reloadFleetDiffs();
     void emitsSecondSummaries();
     void engineRunsFlowEndToEnd();
@@ -741,6 +743,97 @@ void TstDeviceService::loadsFleetWithLinksAndLegacy()
     QCOMPARE(manager->spec(QStringLiteral("multi")).protocol, QStringLiteral("custom"));
     QCOMPARE(manager->linkSpec(QStringLiteral("multi"), QStringLiteral("aux")).protocol,
              QStringLiteral("scpi"));
+}
+
+// 自定义串口协议：即使默认开启 v2，也应创建 legacy DeviceService，
+// 并能把串口打开失败的错误回传到日志。
+void TstDeviceService::loadsCustomSerialAsLegacy()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("fleet.json"));
+
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    const QByteArray json =
+        R"({"devices":[{"id":"serial1","name":"串口设备","protocol":"customSerial",)"
+        R"("host":"COM_AEGIS_NO_SUCH_PORT","baudRate":921600,"autoConnect":false}]})";
+    QCOMPARE(file.write(json), json.size());
+    file.close();
+
+    auto manager = std::make_unique<service::DeviceManager>();
+    QVERIFY(manager->loadFleet(path));
+    const service::LinkSpec spec = manager->linkSpec(QStringLiteral("serial1"), QStringLiteral("main"));
+    QCOMPARE(spec.protocol, QStringLiteral("customSerial"));
+    QCOMPARE(spec.baudRate, 921600);
+
+    service::DeviceService* device = manager->link(QStringLiteral("serial1"), QStringLiteral("main"));
+    QVERIFY(device != nullptr);
+    QVERIFY2(!device->isEngineProxy(), "customSerial 应走 legacy DeviceService");
+
+    QStringList logs;
+    QObject::connect(device, &service::DeviceService::logMessage, this,
+                     [&logs](const QString& message) { logs.append(message); });
+    device->connectCustomSerial(spec.host, spec.baudRate);
+    QVERIFY2(waitUntil([&] {
+        for (const QString& line : logs) {
+            if (line.contains(QStringLiteral("串口错误")))
+                return true;
+        }
+        return false;
+    }, 2000), "串口打开失败未通过 logMessage 回传");
+}
+
+// 同一链路在自定义 TCP（v2 代理）与自定义串口（legacy）之间切换时应重建服务。
+void TstDeviceService::switchesCustomTcpAndSerialLink()
+{
+    const QByteArray previous = qgetenv("AEGIS_ENGINE");
+    qputenv("AEGIS_ENGINE", "v2");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("fleet.json"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    const QByteArray json =
+        R"({"devices":[{"id":"switch","name":"切换","protocol":"custom",)"
+        R"("host":"127.0.0.1","port":19999,"autoConnect":false}]})";
+    QCOMPARE(file.write(json), json.size());
+    file.close();
+
+    auto manager = std::make_unique<service::DeviceManager>();
+    if (previous.isNull())
+        qunsetenv("AEGIS_ENGINE");
+    else
+        qputenv("AEGIS_ENGINE", previous);
+
+    QVERIFY(manager->isV2());
+    QVERIFY(manager->loadFleet(path));
+    service::DeviceService* tcp = manager->link(QStringLiteral("switch"), QStringLiteral("main"));
+    QVERIFY(tcp != nullptr);
+    QVERIFY(tcp->isEngineProxy());
+
+    service::LinkSpec serialSpec = manager->linkSpec(QStringLiteral("switch"), QStringLiteral("main"));
+    serialSpec.protocol = QStringLiteral("customSerial");
+    serialSpec.host = QStringLiteral("COM_AEGIS_NO_SUCH_PORT");
+    serialSpec.baudRate = 115200;
+    manager->connectLink(QStringLiteral("switch"), QStringLiteral("main"), serialSpec);
+    service::DeviceService* serial = manager->link(QStringLiteral("switch"), QStringLiteral("main"));
+    QVERIFY(serial != nullptr);
+    QVERIFY(!serial->isEngineProxy());
+    QCOMPARE(manager->linkSpec(QStringLiteral("switch"), QStringLiteral("main")).protocol,
+             QStringLiteral("customSerial"));
+
+    service::LinkSpec tcpSpec = manager->linkSpec(QStringLiteral("switch"), QStringLiteral("main"));
+    tcpSpec.protocol = QStringLiteral("custom");
+    tcpSpec.host = QStringLiteral("127.0.0.1");
+    tcpSpec.port = 19999;
+    manager->connectLink(QStringLiteral("switch"), QStringLiteral("main"), tcpSpec);
+    service::DeviceService* tcpAgain = manager->link(QStringLiteral("switch"), QStringLiteral("main"));
+    QVERIFY(tcpAgain != nullptr);
+    QVERIFY(tcpAgain->isEngineProxy());
+    QCOMPARE(manager->linkSpec(QStringLiteral("switch"), QStringLiteral("main")).protocol,
+             QStringLiteral("custom"));
 }
 
 // =============================================================================

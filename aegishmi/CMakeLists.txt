@@ -183,31 +183,48 @@ add_library(aegis_core STATIC
     src/infra/secs_client.h
     src/infra/serial_transport.cpp
     src/infra/serial_transport.h
-    src/service/device_service.cpp
-    src/service/device_service.h
-    src/service/device_stats.h
-    src/service/io_thread_pool.cpp
-    src/service/io_thread_pool.h
-    src/service/ingest_worker.cpp
-    src/service/ingest_worker.h
-    src/service/device_manager.cpp
-    src/service/device_manager.h
-    src/service/discovery_service.cpp
-    src/service/discovery_service.h
-    src/service/protocol_driver.h
-    src/service/protocol_registry.cpp
-    src/service/protocol_registry.h
-    src/service/device_summary.h
-    src/service/alarm_monitor.cpp
-    src/service/alarm_monitor.h
-    src/service/mes_uploader.cpp
-    src/service/mes_uploader.h
-    src/service/bom_verifier.cpp
-    src/service/bom_verifier.h
-    src/service/mes_station_checker.cpp
-    src/service/mes_station_checker.h
-    src/service/update_checker.cpp
-    src/service/update_checker.h
+    src/service/device/device_service.cpp
+    src/service/device/device_service.h
+    src/service/device/device_ack_registry.h
+    src/service/device/services/device_protocol_service.cpp
+    src/service/device/services/device_protocol_service.h
+    src/service/device/services/custom_device_service.cpp
+    src/service/device/services/custom_device_service.h
+    src/service/device/services/modbus_device_service.cpp
+    src/service/device/services/modbus_device_service.h
+    src/service/device/services/opcua_device_service.cpp
+    src/service/device/services/opcua_device_service.h
+    src/service/device/services/scpi_device_service.cpp
+    src/service/device/services/scpi_device_service.h
+    src/service/device/services/mqtt_device_service.cpp
+    src/service/device/services/mqtt_device_service.h
+    src/service/device/services/eip_device_service.cpp
+    src/service/device/services/eip_device_service.h
+    src/service/device/services/secs_device_service.cpp
+    src/service/device/services/secs_device_service.h
+    src/service/device/device_stats.h
+    src/service/device/io_thread_pool.cpp
+    src/service/device/io_thread_pool.h
+    src/service/device/ingest_worker.cpp
+    src/service/device/ingest_worker.h
+    src/service/device/device_manager.cpp
+    src/service/device/device_manager.h
+    src/service/device/device_summary.h
+    src/service/alarm/alarm_monitor.cpp
+    src/service/alarm/alarm_monitor.h
+    src/service/mes/mes_uploader.cpp
+    src/service/mes/mes_uploader.h
+    src/service/mes/bom_verifier.cpp
+    src/service/mes/bom_verifier.h
+    src/service/mes/mes_station_checker.cpp
+    src/service/mes/mes_station_checker.h
+    src/service/discovery/discovery_service.cpp
+    src/service/discovery/discovery_service.h
+    src/service/protocol/protocol_driver.h
+    src/service/protocol/protocol_registry.cpp
+    src/service/protocol/protocol_registry.h
+    src/service/update/update_checker.cpp
+    src/service/update/update_checker.h
     src/test/plugin_runner.cpp
     src/test/plugin_runner.h
     src/security/auth_service.cpp
@@ -232,34 +249,38 @@ add_library(aegis_core STATIC
     src/storage/system_repository.h
     src/storage/summary_writer.cpp
     src/storage/summary_writer.h
-    src/engine/time_wheel.cpp
-    src/engine/time_wheel.h
-    src/engine/protocol_handler.cpp
-    src/engine/protocol_handler.h
-    src/engine/handlers/custom_handler.cpp
-    src/engine/handlers/custom_handler.h
-    src/engine/handlers/modbus_tcp_handler.cpp
-    src/engine/handlers/modbus_tcp_handler.h
-    src/engine/handlers/scpi_handler.cpp
-    src/engine/handlers/scpi_handler.h
-    src/engine/handlers/mqtt_handler.cpp
-    src/engine/handlers/mqtt_handler.h
-    src/engine/handlers/eip_handler.cpp
-    src/engine/handlers/eip_handler.h
-    src/engine/iocp_transport.cpp
-    src/engine/iocp_transport.h
-    src/engine/io_shard.cpp
-    src/engine/io_shard.h
-    src/engine/io_engine.cpp
-    src/engine/io_engine.h
-    src/engine/connection_scheduler.cpp
-    src/engine/connection_scheduler.h
-    src/engine/channel_alarm_evaluator.cpp
-    src/engine/channel_alarm_evaluator.h
-    src/engine/telemetry_aggregator.cpp
-    src/engine/telemetry_aggregator.h
-    src/engine/engine_facade.cpp
-    src/engine/engine_facade.h
+    src/engine/core/command_broker.h
+    src/engine/core/link_runtime.h
+    src/engine/core/sample_queue.h
+    src/engine/core/time_wheel.cpp
+    src/engine/core/time_wheel.h
+    src/engine/protocol/protocol_handler.cpp
+    src/engine/protocol/protocol_handler.h
+    src/engine/protocol/handlers/custom_handler.cpp
+    src/engine/protocol/handlers/custom_handler.h
+    src/engine/protocol/handlers/modbus_tcp_handler.cpp
+    src/engine/protocol/handlers/modbus_tcp_handler.h
+    src/engine/protocol/handlers/scpi_handler.cpp
+    src/engine/protocol/handlers/scpi_handler.h
+    src/engine/protocol/handlers/mqtt_handler.cpp
+    src/engine/protocol/handlers/mqtt_handler.h
+    src/engine/protocol/handlers/eip_handler.cpp
+    src/engine/protocol/handlers/eip_handler.h
+    src/engine/transport/iocp_transport.cpp
+    src/engine/transport/iocp_transport.h
+    src/engine/transport/io_shard.cpp
+    src/engine/transport/io_shard.h
+    src/engine/transport/io_engine.cpp
+    src/engine/transport/io_engine.h
+    src/engine/transport/connection_scheduler.cpp
+    src/engine/transport/connection_scheduler.h
+    src/engine/telemetry/channel_alarm_evaluator.cpp
+    src/engine/telemetry/channel_alarm_evaluator.h
+    src/engine/telemetry/telemetry_aggregator.cpp
+    src/engine/telemetry/telemetry_aggregator.h
+    src/engine/telemetry/telemetry_snapshot.h
+    src/engine/facade/engine_facade.cpp
+    src/engine/facade/engine_facade.h
 )
 
 # PUBLIC：本工程内所有目标都能以 "protocol/frame.h" 这种形式包含头文件。

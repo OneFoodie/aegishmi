@@ -22,7 +22,7 @@
 #include <thread>
 
 #include "infra/opcua_client.h"
-#include "service/device_service.h"
+#include "service/device/device_service.h"
 
 #ifdef AEGIS_HAS_OPCUA
 #include <open62541.h>

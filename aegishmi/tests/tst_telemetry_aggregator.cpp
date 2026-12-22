@@ -12,10 +12,10 @@
 
 #include "core/chunk_ring_buffer.h"
 #include "core/device_config.h"
-#include "engine/channel_alarm_evaluator.h"
-#include "engine/engine_facade.h"
-#include "engine/sample_queue.h"
-#include "engine/telemetry_aggregator.h"
+#include "engine/core/sample_queue.h"
+#include "engine/facade/engine_facade.h"
+#include "engine/telemetry/channel_alarm_evaluator.h"
+#include "engine/telemetry/telemetry_aggregator.h"
 #include "storage/system_repository.h"
 
 using namespace aegis;

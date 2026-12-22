@@ -8,7 +8,7 @@
 #include <QTemporaryDir>
 
 #include "core/station_config.h"
-#include "service/update_checker.h"
+#include "service/update/update_checker.h"
 
 using namespace aegis;
 

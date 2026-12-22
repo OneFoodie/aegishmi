@@ -15,8 +15,8 @@
 #include <QVector>
 
 #include "core/device_config.h"
-#include "engine/engine_facade.h"
-#include "service/device_manager.h"
+#include "engine/facade/engine_facade.h"
+#include "service/device/device_manager.h"
 
 using namespace aegis;
 

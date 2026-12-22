@@ -43,12 +43,12 @@
 ### 2.1 引擎基础设施
 
 - 新增文件：
-  - `src/engine/time_wheel.h/.cpp`：分片内定时器轮（毫秒级 tick，支持一次性/周期任务、取消）。
-  - `src/engine/link_connection.h/.cpp`：轻量链路状态（deviceId/linkId/protocol/状态/统计/接入 socket 句柄/协议状态指针），不包含 QObject 信号槽树。
-  - `src/engine/io_shard.h/.cpp`：I/O 分片线程，持有事件循环与若干 `LinkConnection`，管理 `QTcpSocket` 异步读写、解码缓冲与定时任务。**实现取舍**：每个活动链路保留一个 `QTcpSocket` 异步句柄，但不再创建 8 种协议客户端 QObject 与多套 QTimer。
-  - `src/engine/io_engine.h/.cpp`：按 `N = clamp(CPU 核数/4, 2, 8)` 创建分片，按当前连接数最少分配链路；提供 `submitConnect(link)`、`closeLink`、`shutdown`。
-  - `src/engine/protocol_handler.h`：协议处理器接口（连接建立、字节流解析、定时回调、构建心跳/命令/写操作、错误回调）。
-  - `src/engine/handlers/`：`custom_handler`、`modbus_tcp_handler`、`scpi_handler`、`mqtt_handler`、`eip_handler`、`secs_handler`。
+  - `src/engine/core/time_wheel.h/.cpp`：分片内定时器轮（毫秒级 tick，支持一次性/周期任务、取消）。
+  - `src/engine/core/link_runtime.h`：轻量链路运行状态（状态/统计/最近入站时间/重连次数），不包含 QObject 信号槽树。
+  - `src/engine/transport/io_shard.h/.cpp`：I/O 分片线程，持有事件循环与若干链路对象，管理异步读写、解码缓冲与定时任务。**实现取舍**：每个活动链路保留异步句柄，但不再创建 8 种协议客户端 QObject 与多套 QTimer。
+  - `src/engine/transport/io_engine.h/.cpp`：按 `N = clamp(CPU 核数/4, 2, 8)` 创建分片，按当前连接数最少分配链路；提供 `submitConnect(link)`、`closeLink`、`shutdown`。
+  - `src/engine/protocol/protocol_handler.h`：协议处理器接口（连接建立、字节流解析、定时回调、构建心跳/命令/写操作、错误回调）。
+  - `src/engine/protocol/handlers/`：`custom_handler`、`modbus_tcp_handler`、`scpi_handler`、`mqtt_handler`、`eip_handler`、`secs_handler`。
     - 复用 `src/protocol/*` 编解码与现有 `src/infra/*client.cpp` 状态机逻辑。
     - OPC UA / Modbus RTU 通过 `DedicatedExecutor` 适配现有 `OpcUaClient`/`ModbusRtuClient`，不进入普通分片。
 - CMake：加入 `aegis_core` 源文件清单；保持旧代码可编译。
@@ -66,7 +66,7 @@
 
 ### 2.3 ConnectionScheduler
 
-- 文件：`src/engine/connection_scheduler.h/.cpp`
+- 文件：`src/engine/transport/connection_scheduler.h/.cpp`
 - 行为：
   - 每分片默认并发上限 64（`N × 64` 全局上限，可配置）；批量填满槽位，0~1ms 抖动，替代 `DeviceManager` 的 50~80ms 单条补位。
   - 2s 连接超时交给分片时间轮；成功/失败立即释放槽位。
@@ -77,7 +77,7 @@
 
 ### 2.4 EngineFacade 骨架
 
-- 文件：`src/engine/engine_facade.h/.cpp`
+- 文件：`src/engine/facade/engine_facade.h/.cpp`
 - 提供与上层兼容的最小接口：
   - 设备/链路加载与连接控制（`loadFleet`、`connectAll`、`disconnectDevice`、`ids`、`linkIds`、查询 `DeviceSpec/LinkSpec`）。
   - 命令/查询接口：`sendCommand`、`queryText`、`sampleWindow`、`runMotion`/`abortMotion`（后续完整接入）。
@@ -90,9 +90,9 @@
 ### 3.1 聚合器
 
 - 新增文件：
-  - `src/engine/sample_queue.h`（有界 SPSC/MPSC 批量队列，溢出丢弃最旧并计数）
-  - `src/engine/telemetry_snapshot.h`（不可变 UI 快照结构：聚合计数、变化设备列表、增量报警、批量日志、统计）
-  - `src/engine/telemetry_aggregator.h/.cpp`
+  - `src/engine/core/sample_queue.h`（有界 SPSC/MPSC 批量队列，溢出丢弃最旧并计数）
+  - `src/engine/telemetry/telemetry_snapshot.h`（不可变 UI 快照结构：聚合计数、变化设备列表、增量报警、批量日志、统计）
+  - `src/engine/telemetry/telemetry_aggregator.h/.cpp`
 - 职责：
   - 20ms 批量消费各分片 SampleChunk：更新每链路 frames/bytes/stat、累加秒级摘要。
   - 每 200ms 发布一次 UI 快照；UI 邮箱只保留最新一份，合并中间快照。

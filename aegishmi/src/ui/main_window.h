@@ -2,7 +2,7 @@
 
 #include "core/language_manager.h"
 #include "core/station_config.h"
-#include "service/discovery_service.h" // 发现式入网（按钮 + 结果列表）
+#include "service/discovery/discovery_service.h" // 发现式入网（按钮 + 结果列表）
 
 #include <QMainWindow> // 主窗口基类
 #include <QHash>
@@ -134,6 +134,9 @@ private:
     void updateDeviceItem(const QString& id);                 // 更新列表项状态
     void populateLinkCombo(const QString& id);                // 设备 -> 链路下拉
     void applySpecToControls(const QString& id);              // 选中设备/链路 -> 表单
+    void refreshSerialPorts();                                // 枚举本机串口并填充下拉
+    void refreshFleetCombo();                                 // 枚举可用设备清单并回显当前项
+    void switchFleetConfig(const QString& path);              // 运行时切换设备清单
     bool anyLinkConnected(const QString& id) const;           // 是否有任一条链路已连接
     void applyRolePermissions();           // 按当前用户角色启用/禁用操作
     void updateAlarmTab();                 // 报警页签标题显示未恢复数量
@@ -206,6 +209,8 @@ private:
 
     // ---- 左侧控制区 ----
     QLabel* userLabel_ = nullptr;         // 当前用户/角色
+    QLabel* fleetLabel_ = nullptr;        // "设备清单"标题
+    QComboBox* fleetCombo_ = nullptr;     // 设备清单切换（fleet*.json）
     QLabel* deviceListLabel_ = nullptr;   // "设备列表"标题（随语言切换）
     QLabel* linkLabel_ = nullptr;         // "链路"标题（随语言切换）
     QPushButton* switchUserButton_ = nullptr; // 切换用户
@@ -220,9 +225,10 @@ private:
     QComboBox* languageCombo_ = nullptr; // 界面语言（SY-06）
     QComboBox* protocolCombo_ = nullptr; // 协议选择：自定义 / Modbus TCP / Modbus RTU / OPC UA / SCPI
     QLineEdit* hostEdit_ = nullptr;
+    QComboBox* serialPortCombo_ = nullptr; // 本机串口枚举（RTU / 自定义串口）
     QSpinBox* portSpin_ = nullptr;
     QSpinBox* unitSpin_ = nullptr;       // Modbus 从站地址
-    QComboBox* baudCombo_ = nullptr;     // RTU 波特率
+    QComboBox* baudCombo_ = nullptr;     // RTU / 自定义串口波特率
     QLineEdit* scpiQueryEdit_ = nullptr;    // SCPI 周期查询命令
     QSpinBox* scpiPollSpin_ = nullptr;      // SCPI 轮询周期（ms）
     QDoubleSpinBox* scpiScaleSpin_ = nullptr; // SCPI 读数换算系数

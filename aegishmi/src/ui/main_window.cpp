@@ -2,13 +2,13 @@
 
 #include "security/auth_service.h"   // 当前用户与审计
 #include "core/fleet_layout.h"       // 模拟器虚拟设备端口→协议映射
-#include "engine/engine_facade.h"    // v2 引擎快照
-#include "engine/telemetry_snapshot.h"
-#include "service/alarm_monitor.h"   // 阈值报警
-#include "service/device_manager.h"  // 多设备管理
-#include "service/device_service.h"  // DeviceStats / ChunkRingBuffer 的完整定义
-#include "service/mes_uploader.h"    // MES 上传
-#include "service/update_checker.h"  // 轻量版本检测（SY-05）
+#include "engine/facade/engine_facade.h"    // v2 引擎快照
+#include "engine/telemetry/telemetry_snapshot.h"
+#include "service/alarm/alarm_monitor.h"   // 阈值报警
+#include "service/device/device_manager.h"  // 多设备管理
+#include "service/device/device_service.h"  // DeviceStats / ChunkRingBuffer 的完整定义
+#include "service/mes/mes_uploader.h"    // MES 上传
+#include "service/update/update_checker.h"  // 轻量版本检测（SY-05）
 #include "storage/summary_writer.h"  // 摘要异步写入
 #include "storage/system_repository.h" // 审计/报警存储
 #include "storage/test_repository.h" // SQLite 仓储
@@ -51,6 +51,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QHostAddress>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
@@ -67,6 +68,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QSerialPortInfo>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -104,6 +106,7 @@ QString protocolKeyFromIndex(int index)
     case 8: return QStringLiteral("dnp3");
     case 9: return QStringLiteral("secsGem");
     case 10: return QStringLiteral("discovery");
+    case 11: return QStringLiteral("customSerial");
     default: return QStringLiteral("custom");
     }
 }
@@ -122,6 +125,7 @@ int protocolIndexFromKey(const QString& key)
     if (key == QLatin1String("discovery") || key == QLatin1String("profinet")
         || key == QLatin1String("ethercat"))
         return 10;
+    if (key == QLatin1String("customSerial")) return 11;
     return 0;
 }
 
@@ -149,7 +153,91 @@ bool protocolUsesPort(int index)
 
 bool protocolUsesOptions(int index)
 {
-    return index >= 5;
+    return index >= 5 && index <= 10;
+}
+
+// 链路地址摘要：串口显示端口 + 波特率，TCP/其它显示 host:port，OPC UA 显示端点。
+QString linkAddressText(const service::LinkSpec& link)
+{
+    if (link.protocol == QLatin1String("opcUa")) {
+        return link.endpoint.isEmpty()
+            ? QStringLiteral("opc.tcp://%1:%2").arg(link.host).arg(link.port)
+            : link.endpoint;
+    }
+    if (link.protocol == QLatin1String("modbusRtu")
+        || link.protocol == QLatin1String("customSerial")) {
+        return QStringLiteral("%1 @ %2 bps").arg(link.host).arg(link.baudRate);
+    }
+    return QStringLiteral("%1:%2").arg(link.host).arg(link.port);
+}
+
+// 设备清单候选：当前清单、其同级 fleet*.json，以及程序/源码目录下的 configs/devices。
+QStringList candidateFleetPaths(const QString& currentPath)
+{
+    QStringList result;
+    auto appendUnique = [&result](const QString& path) {
+        if (path.isEmpty())
+            return;
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isFile())
+            return;
+        const QString absolute = info.absoluteFilePath();
+        if (!result.contains(absolute))
+            result.append(absolute);
+    };
+
+    appendUnique(currentPath);
+    if (!currentPath.isEmpty()) {
+        const QDir siblingDir = QFileInfo(currentPath).absoluteDir();
+        const QFileInfoList siblings =
+            siblingDir.entryInfoList({QStringLiteral("fleet*.json")}, QDir::Files, QDir::Name);
+        for (const QFileInfo& info : siblings)
+            appendUnique(info.absoluteFilePath());
+    }
+
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QStringList dirs{
+        appDir + QStringLiteral("/configs/devices"),
+        appDir + QStringLiteral("/../../configs/devices"),
+    };
+    for (const QString& dirPath : dirs) {
+        const QDir dir(dirPath);
+        if (!dir.exists())
+            continue;
+        const QFileInfoList files =
+            dir.entryInfoList({QStringLiteral("fleet*.json")}, QDir::Files, QDir::Name);
+        for (const QFileInfo& info : files)
+            appendUnique(info.absoluteFilePath());
+    }
+    return result;
+}
+
+// 设备清单下拉文案：文件名 + 设备数/链路数，双链路配置一眼能区分。
+QString fleetDisplayLabel(const QString& path)
+{
+    const QFileInfo info(path);
+    if (info.isDir())
+        return QStringLiteral("%1（目录）").arg(info.fileName());
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return info.fileName();
+    QJsonParseError parseError{};
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject())
+        return info.fileName();
+
+    const QJsonArray devices = document.object().value(QStringLiteral("devices")).toArray();
+    int links = 0;
+    for (const QJsonValue& device : devices) {
+        const QJsonArray deviceLinks =
+            device.toObject().value(QStringLiteral("links")).toArray();
+        links += deviceLinks.isEmpty() ? 1 : deviceLinks.size();
+    }
+    return QStringLiteral("%1（%2 设备 · %3 链路）")
+        .arg(info.fileName())
+        .arg(devices.size())
+        .arg(links);
 }
 
 } // namespace
@@ -429,6 +517,8 @@ void MainWindow::buildUi()
     // 探针台页：2D 晶圆图 + 温度/接触电阻/良率 + 事件流（SECS/GEM 设备）。
     probePage_ = new ProbePage(auth_, this);
     tabs_->addTab(probePage_, tr("探针台"));
+    // 隐藏半导体检测（探针台）菜单入口；保留页面实现便于后续恢复。
+    tabs_->setTabVisible(TabProbe, false);
 
     // 自动测试页需要访问设备服务（下发命令、采集窗口）与数据库（保存结果）。
     // 具体测试哪台设备由设备列表选择后调用 setDevice() 决定。
@@ -608,6 +698,8 @@ void MainWindow::retranslateUi()
         if (userTabIndex_ >= 0)
             tabs_->setTabToolTip(userTabIndex_, tr("账号、角色与口令管理（仅管理员）"));
     }
+    if (fleetLabel_ != nullptr)
+        fleetLabel_->setText(tr("设备清单"));
     if (deviceListLabel_ != nullptr)
         deviceListLabel_->setText(tr("设备列表"));
     if (linkLabel_ != nullptr)
@@ -922,7 +1014,8 @@ void MainWindow::refreshFaceplate()
         address = link.endpoint.isEmpty()
             ? QStringLiteral("opc.tcp://%1:%2").arg(link.host).arg(link.port)
             : link.endpoint;
-    } else if (link.protocol == QLatin1String("modbusRtu")) {
+    } else if (link.protocol == QLatin1String("modbusRtu")
+               || link.protocol == QLatin1String("customSerial")) {
         address = QStringLiteral("%1 @ %2 bps").arg(link.host).arg(link.baudRate);
     } else {
         address = QStringLiteral("%1:%2").arg(link.host).arg(link.port);
@@ -976,6 +1069,34 @@ QWidget* MainWindow::createMonitorPage()
     left->addWidget(makeSectionTitle(QStringLiteral("① 选择设备并连接")));
     left->addWidget(makeHint(QStringLiteral(
         "选中设备后先核对协议与地址，再点击“连接”；连接期间参数锁定，断开后可修改。")));
+
+    // 设备清单：直接切换 fleet*.json（含 TCP+串口双链路清单），无需改环境变量重启。
+    auto* fleetRow = new QHBoxLayout();
+    fleetLabel_ = new QLabel(QStringLiteral("设备清单"));
+    fleetRow->addWidget(fleetLabel_);
+    fleetCombo_ = new QComboBox();
+    fleetCombo_->setObjectName(QStringLiteral("fleetCombo"));
+    fleetCombo_->setToolTip(QStringLiteral(
+        "选择设备清单（configs/devices/fleet*.json）。\n"
+        "每个清单可包含多台设备及其主/辅链路；切换后自动重新加载并连接 autoConnect 链路。"));
+    fleetRow->addWidget(fleetCombo_, 1);
+    left->addLayout(fleetRow);
+    connect(fleetCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int index) {
+                if (index < 0)
+                    return;
+                const QString path = fleetCombo_->itemData(index).toString();
+                if (path.isEmpty())
+                    return;
+                const QString current = manager_->fleetPath();
+                if (!current.isEmpty()
+                    && QFileInfo(path).absoluteFilePath()
+                        == QFileInfo(current).absoluteFilePath())
+                    return;
+                switchFleetConfig(path);
+            });
+    refreshFleetCombo();
+
     connect(switchUserButton_, &QPushButton::clicked, this, &MainWindow::switchUser);
     connect(languageCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             [this](int index) {
@@ -1033,6 +1154,7 @@ QWidget* MainWindow::createMonitorPage()
     linkLabel_ = new QLabel(QStringLiteral("链路"));
     linkRow->addWidget(linkLabel_);
     linkCombo_ = new QComboBox();
+    linkCombo_->setObjectName(QStringLiteral("linkCombo"));
     linkCombo_->setToolTip(QStringLiteral(
         "一台设备可配置主/辅多条链路：主链路负责波形与摘要，辅助链路只做命令/测量。\n"
         "连接/断开只作用于当前选中的链路。"));
@@ -1060,11 +1182,12 @@ QWidget* MainWindow::createMonitorPage()
 
     // ---- 连接参数 ----
     left->addWidget(makeHint(QStringLiteral(
-        "协议决定下面哪些参数生效：自定义协议用端口；Modbus 用站号；RTU 用串口与波特率；"
-        "OPC UA 用端点 URL；SCPI 用查询命令与换算系数。")));
+        "协议决定下面哪些参数生效：自定义 TCP 用端口；自定义串口 / RTU 用串口与波特率；"
+        "Modbus 用站号；OPC UA 用端点 URL；SCPI 用查询命令与换算系数。")));
     auto* form = new QFormLayout();
 
     protocolCombo_ = new QComboBox();
+    protocolCombo_->setObjectName(QStringLiteral("protocolCombo"));
     protocolCombo_->addItem(QStringLiteral("自定义协议 (TCP)"), 0);
     protocolCombo_->addItem(QStringLiteral("Modbus TCP"), 1);
     protocolCombo_->addItem(QStringLiteral("Modbus RTU (串口)"), 2);
@@ -1072,8 +1195,19 @@ QWidget* MainWindow::createMonitorPage()
     protocolCombo_->addItem(QStringLiteral("SCPI 仪器 (TCP)"), 4);
     protocolCombo_->addItem(QStringLiteral("EtherNet/IP (CIP)"), 5);
     protocolCombo_->addItem(QStringLiteral("MQTT 3.1.1"), 6);
+    protocolCombo_->addItem(QStringLiteral("自定义协议 (串口)"), 11);
 
     hostEdit_ = new QLineEdit(QStringLiteral("127.0.0.1"));
+    hostEdit_->setObjectName(QStringLiteral("hostEdit"));
+    serialPortCombo_ = new QComboBox();
+    serialPortCombo_->setEnabled(false);
+    refreshSerialPorts();
+    connect(serialPortCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int index) {
+                const QString port = serialPortCombo_->itemData(index).toString();
+                if (!port.isEmpty() && hostEdit_ != nullptr)
+                    hostEdit_->setText(port);
+            });
     portSpin_ = new QSpinBox();
     portSpin_->setRange(1, 65535);
     portSpin_->setValue(9527); // 自定义协议模拟器默认端口
@@ -1084,9 +1218,11 @@ QWidget* MainWindow::createMonitorPage()
     unitSpin_->setEnabled(false);
 
     baudCombo_ = new QComboBox();
+    baudCombo_->setObjectName(QStringLiteral("baudCombo"));
     baudCombo_->addItems({QStringLiteral("9600"), QStringLiteral("19200"),
                           QStringLiteral("38400"), QStringLiteral("57600"),
-                          QStringLiteral("115200")});
+                          QStringLiteral("115200"), QStringLiteral("230400"),
+                          QStringLiteral("460800"), QStringLiteral("921600")});
     baudCombo_->setCurrentText(QStringLiteral("115200"));
     baudCombo_->setEnabled(false);
 
@@ -1121,11 +1257,12 @@ QWidget* MainWindow::createMonitorPage()
     protocolCombo_->setToolTip(QStringLiteral(
         "通信协议。切换后端口会按协议给默认值；连接期间不可修改。"));
     hostEdit_->setToolTip(QStringLiteral(
-        "设备地址：IP、串口名（如 COM3）或 OPC UA 端点 URL。"));
+        "设备地址：IP、串口名（如 COM3 / /dev/ttyUSB0）或 OPC UA 端点 URL。"));
+    serialPortCombo_->setToolTip(QStringLiteral("枚举本机可用串口，选择后自动填入地址/串口。"));
     portSpin_->setToolTip(QStringLiteral(
         "TCP 端口：自定义协议默认 9527，Modbus TCP 502，SCPI 5025。"));
     unitSpin_->setToolTip(QStringLiteral("Modbus 从站地址（1~247）。"));
-    baudCombo_->setToolTip(QStringLiteral("Modbus RTU 串口波特率，需与设备一致。"));
+    baudCombo_->setToolTip(QStringLiteral("串口波特率，需与设备一致（RTU / 自定义串口）。"));
     scpiQueryEdit_->setToolTip(QStringLiteral(
         "周期查询命令，例如 MEAS:VOLT:DC?；结果写入 CH0。"));
     scpiPollSpin_->setToolTip(QStringLiteral(
@@ -1135,6 +1272,7 @@ QWidget* MainWindow::createMonitorPage()
 
     form->addRow(QStringLiteral("协议"), protocolCombo_);
     form->addRow(QStringLiteral("地址/串口"), hostEdit_);
+    form->addRow(QStringLiteral("已发现串口"), serialPortCombo_);
     form->addRow(QStringLiteral("端口"), portSpin_);
     form->addRow(QStringLiteral("站号"), unitSpin_);
     form->addRow(QStringLiteral("波特率"), baudCombo_);
@@ -1148,12 +1286,13 @@ QWidget* MainWindow::createMonitorPage()
     connect(protocolCombo_, &QComboBox::currentIndexChanged, this, [this](int index) {
         const int type = protocolCombo_->itemData(index).toInt();
         const bool modbus = (type == 1 || type == 2);
-        const bool rtu = type == 2;
+        const bool serial = (type == 2 || type == 11);
         const bool opcua = type == 3;
         const bool scpi = type == 4;
 
         unitSpin_->setEnabled(modbus);
-        baudCombo_->setEnabled(rtu);
+        baudCombo_->setEnabled(serial);
+        serialPortCombo_->setEnabled(serial);
         portSpin_->setEnabled(protocolUsesPort(type));
         scpiQueryEdit_->setEnabled(scpi);
         scpiPollSpin_->setEnabled(scpi);
@@ -1165,10 +1304,20 @@ QWidget* MainWindow::createMonitorPage()
             if (hostEdit_->text() == QLatin1String("127.0.0.1"))
                 hostEdit_->setText(QStringLiteral("opc.tcp://127.0.0.1:4840"));
         } else {
-            hostEdit_->setPlaceholderText(rtu ? QStringLiteral("COM3")
-                                              : QStringLiteral("127.0.0.1"));
+            hostEdit_->setPlaceholderText(serial ? QStringLiteral("COM3")
+                                                 : QStringLiteral("127.0.0.1"));
             if (hostEdit_->text().startsWith(QLatin1String("opc.tcp://")))
                 hostEdit_->setText(QStringLiteral("127.0.0.1"));
+        }
+
+        if (serial) {
+            refreshSerialPorts();
+            const QString host = hostEdit_->text().trimmed();
+            if (host == QLatin1String("127.0.0.1")) {
+                const QString port = serialPortCombo_->currentData().toString();
+                if (!port.isEmpty())
+                    hostEdit_->setText(port);
+            }
         }
 
         // 只有当前端口还是某个协议的默认值时才跟着切换，避免覆盖用户手填端口。
@@ -1176,7 +1325,7 @@ QWidget* MainWindow::createMonitorPage()
         const bool isProtocolDefault = port == 9527 || port == 5020 || port == 5025
             || port == 44818 || port == 1883 || port == 2404
             || port == 20000 || port == 5000;
-        if (!rtu && isProtocolDefault)
+        if (!serial && isProtocolDefault)
             portSpin_->setValue(defaultPortForIndex(type));
     });
 
@@ -1201,8 +1350,9 @@ QWidget* MainWindow::createMonitorPage()
     left->addWidget(makeHint(QStringLiteral(
         "右侧波形实时刷新；下表每秒更新每条链路的在线状态、最近入站延迟与累计帧数。")));
     linkHealthTable_ = new QTableWidget(0, 5);
+    linkHealthTable_->setObjectName(QStringLiteral("linkHealthTable"));
     linkHealthTable_->setHorizontalHeaderLabels(
-        {QStringLiteral("链路"), QStringLiteral("协议"), QStringLiteral("状态"),
+        {QStringLiteral("链路"), QStringLiteral("协议 / 地址"), QStringLiteral("状态"),
          QStringLiteral("延迟"), QStringLiteral("帧数")});
     linkHealthTable_->verticalHeader()->setVisible(false);
     linkHealthTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
@@ -1347,6 +1497,11 @@ void MainWindow::toggleConnection()
         }
     }
 
+    if ((type == 2 || type == 11) && link.host.isEmpty()) {
+        appendLog(QStringLiteral("请先填写或选择串口"));
+        return;
+    }
+
     // 新协议的专属参数走 JSON；解析失败直接中止，避免带着半截配置去连接。
     if (protocolUsesOptions(type)) {
         const QString text = optionsEdit_->text().trimmed();
@@ -1394,10 +1549,15 @@ void MainWindow::onDeviceConnectionChanged(const QString& id, const QString& lin
         resetCapture();
     }
 
+    if (id == currentDeviceId_)
+        refreshLinkHealth();
+
     if (id != currentDeviceId_ || linkId != currentLinkId_)
         return;
 
     refreshHeader();
+    refreshFaceplate();
+    updateStatsLabel();
     statusLabel_->setText(connected ? QStringLiteral("已连接") : QStringLiteral("未连接"));
     statusLabel_->setToolTip(detail);
     setStatusTone(statusLabel_, connected ? StatusTone::Ok : StatusTone::Neutral);
@@ -1411,7 +1571,9 @@ void MainWindow::onDeviceConnectionChanged(const QString& id, const QString& lin
     portSpin_->setEnabled(!connected && (type == 0 || type == 1 || type == 4));
     protocolCombo_->setEnabled(!connected);
     unitSpin_->setEnabled(!connected && (type == 1 || type == 2));
-    baudCombo_->setEnabled(!connected && type == 2);
+    const bool serial = (type == 2 || type == 11);
+    baudCombo_->setEnabled(!connected && serial);
+    serialPortCombo_->setEnabled(!connected && serial);
     scpiQueryEdit_->setEnabled(!connected && type == 4);
     scpiPollSpin_->setEnabled(!connected && type == 4);
     scpiScaleSpin_->setEnabled(!connected && type == 4);
@@ -1464,9 +1626,21 @@ void MainWindow::refreshDeviceList()
     for (const QString& id : ids) {
         const service::DeviceSpec spec = manager_->spec(id);
         names.append(spec.name);
-        tooltips.append(QStringLiteral("%1  %2:%3")
-                            .arg(spec.protocol, spec.host)
-                            .arg(spec.port));
+        const QStringList linkIds = manager_->linkIds(id);
+        if (linkIds.size() > 1) {
+            // 多链路设备：提示完整列出主/辅链路及各自地址，便于现场核对。
+            QStringList parts;
+            for (const QString& linkId : linkIds) {
+                const service::LinkSpec link = manager_->linkSpec(id, linkId);
+                parts << QStringLiteral("%1 %2 %3")
+                             .arg(linkId, link.protocol, linkAddressText(link));
+            }
+            tooltips.append(parts.join(QLatin1Char('\n')));
+        } else {
+            tooltips.append(QStringLiteral("%1  %2:%3")
+                                .arg(spec.protocol, spec.host)
+                                .arg(spec.port));
+        }
     }
     {
         QSignalBlocker blocker(deviceModel_);
@@ -1504,10 +1678,15 @@ void MainWindow::populateLinkCombo(const QString& id)
     const QStringList links = manager_->linkIds(id);
     for (const QString& linkId : links) {
         const service::LinkSpec spec = manager_->linkSpec(id, linkId);
-        linkCombo_->addItem(QStringLiteral("%1（%2）")
-                                .arg(linkId, spec.isMain() ? QStringLiteral("主链路")
-                                                           : QStringLiteral("辅助链路")),
+        const QString roleText = spec.isMain() ? QStringLiteral("主链路")
+                                               : QStringLiteral("辅助链路");
+        linkCombo_->addItem(QStringLiteral("%1（%2 · %3）")
+                                .arg(linkId, roleText, linkAddressText(spec)),
                             linkId);
+        linkCombo_->setItemData(
+            linkCombo_->count() - 1,
+            QStringLiteral("%1 · %2 · %3").arg(linkId, spec.protocol, linkAddressText(spec)),
+            Qt::ToolTipRole);
     }
 
     currentLinkId_ = manager_->mainLinkId(id);
@@ -1518,11 +1697,125 @@ void MainWindow::populateLinkCombo(const QString& id)
         linkCombo_->setCurrentIndex(index);
 }
 
+void MainWindow::refreshSerialPorts()
+{
+    if (serialPortCombo_ == nullptr)
+        return;
+
+    const QString current = hostEdit_ != nullptr ? hostEdit_->text().trimmed() : QString();
+    QSignalBlocker blocker(serialPortCombo_);
+    serialPortCombo_->clear();
+
+    for (const QSerialPortInfo& info : QSerialPortInfo::availablePorts()) {
+        const QString name = info.portName();
+        if (name.isEmpty())
+            continue;
+        QString label = name;
+        if (!info.description().isEmpty())
+            label += QStringLiteral(" — ") + info.description();
+        serialPortCombo_->addItem(label, name);
+    }
+    if (serialPortCombo_->count() == 0)
+        serialPortCombo_->addItem(QStringLiteral("未发现串口"), QString());
+
+    const int index = serialPortCombo_->findData(current);
+    if (index >= 0)
+        serialPortCombo_->setCurrentIndex(index);
+}
+
+// 枚举可用设备清单并回显当前加载项；没有候选时禁用下拉。
+void MainWindow::refreshFleetCombo()
+{
+    if (fleetCombo_ == nullptr || manager_ == nullptr)
+        return;
+
+    const QString current = manager_->fleetPath();
+    const QString currentAbs = current.isEmpty()
+        ? QString()
+        : QFileInfo(current).absoluteFilePath();
+
+    QSignalBlocker blocker(fleetCombo_);
+    fleetCombo_->clear();
+    const QStringList paths = candidateFleetPaths(current);
+    int currentIndex = -1;
+    for (const QString& path : paths) {
+        fleetCombo_->addItem(fleetDisplayLabel(path), path);
+        const int index = fleetCombo_->count() - 1;
+        fleetCombo_->setItemData(index, QDir::toNativeSeparators(path), Qt::ToolTipRole);
+        if (!currentAbs.isEmpty() && QFileInfo(path).absoluteFilePath() == currentAbs)
+            currentIndex = index;
+    }
+    if (currentIndex >= 0)
+        fleetCombo_->setCurrentIndex(currentIndex);
+    fleetCombo_->setEnabled(!paths.isEmpty());
+}
+
+// 运行时切换设备清单：断开旧链路 -> 加载新清单 -> 自动连接 autoConnect 链路。
+void MainWindow::switchFleetConfig(const QString& path)
+{
+    if (manager_ == nullptr)
+        return;
+    if (testPage_ != nullptr && testPage_->isRunning()) {
+        appendLog(QStringLiteral("测试执行中，不能切换设备清单"));
+        refreshFleetCombo();
+        return;
+    }
+
+    if (dailyCheckRunning_) {
+        if (service::DeviceService* previous = currentDevice())
+            previous->cancelSampleWindow(dailyCheckCaptureId_);
+        dailyCheckRunning_ = false;
+        dailyCheckCaptureId_ = 0;
+        if (checkButton_ != nullptr) {
+            checkButton_->setEnabled(true);
+            checkButton_->setText(QStringLiteral("日常点检"));
+        }
+    }
+
+    const QString previous = manager_->fleetPath();
+    const QString targetAbs = QFileInfo(path).absoluteFilePath();
+    if (!previous.isEmpty()
+        && QFileInfo(previous).absoluteFilePath() == targetAbs)
+        return;
+
+    manager_->disconnectAll();
+    currentDeviceId_.clear();
+    currentLinkId_.clear();
+    alarmCounts_.clear();
+    if (waveform_ != nullptr)
+        waveform_->clearData();
+    resetCapture();
+    pointsAdded_ = 0;
+    pointsLastSecond_ = 0;
+
+    QString error;
+    if (!manager_->loadFleet(path, &error)) {
+        appendLog(QStringLiteral("切换设备清单失败：%1")
+                      .arg(error.isEmpty() ? QDir::toNativeSeparators(path) : error));
+        // loadFleet 会先清空旧设备；失败时用原清单恢复，避免界面变空。
+        if (!previous.isEmpty()) {
+            QString restoreError;
+            manager_->loadFleet(previous, &restoreError);
+            QTimer::singleShot(300, this, [this] { manager_->connectAll(); });
+        }
+        refreshFleetCombo();
+        QMessageBox::warning(this, QStringLiteral("设备清单"),
+                             QStringLiteral("加载设备清单失败：%1")
+                                 .arg(error.isEmpty() ? QDir::toNativeSeparators(path) : error));
+        return;
+    }
+
+    appendLog(QStringLiteral("已切换设备清单：%1").arg(QDir::toNativeSeparators(path)));
+    refreshFleetCombo();
+    QTimer::singleShot(300, this, [this] { manager_->connectAll(); });
+}
+
 // 把设备/链路 spec 填回连接表单（不覆盖用户正在编辑的字段时由调用方保证）。
 void MainWindow::applySpecToControls(const QString& id)
 {
     const service::LinkSpec spec = manager_->linkSpec(id, currentLinkId_);
     const int type = protocolIndexFromKey(spec.protocol);
+    const bool serial = (type == 2 || type == 11);
 
     const int comboIndex = protocolCombo_->findData(type);
     protocolCombo_->setCurrentIndex(comboIndex >= 0 ? comboIndex : 0);
@@ -1533,6 +1826,8 @@ void MainWindow::applySpecToControls(const QString& id)
     } else {
         hostEdit_->setText(spec.host);
     }
+    if (serial)
+        refreshSerialPorts();
     portSpin_->setValue(spec.port);
     unitSpin_->setValue(spec.unitId);
     baudCombo_->setCurrentText(QString::number(spec.baudRate));
@@ -1547,10 +1842,11 @@ void MainWindow::applySpecToControls(const QString& id)
     const service::DeviceService* device = manager_->link(id, currentLinkId_);
     const bool connected = device != nullptr && device->isConnected();
     hostEdit_->setEnabled(!connected);
+    serialPortCombo_->setEnabled(!connected && serial);
     portSpin_->setEnabled(!connected && protocolUsesPort(type));
     protocolCombo_->setEnabled(!connected);
     unitSpin_->setEnabled(!connected && (type == 1 || type == 2));
-    baudCombo_->setEnabled(!connected && type == 2);
+    baudCombo_->setEnabled(!connected && serial);
     scpiQueryEdit_->setEnabled(!connected && type == 4);
     scpiPollSpin_->setEnabled(!connected && type == 4);
     scpiScaleSpin_->setEnabled(!connected && type == 4);
@@ -1574,6 +1870,7 @@ void MainWindow::onDeviceSelected(int row)
     if (id == currentDeviceId_) {
         if (linkCombo_ != nullptr && linkCombo_->count() == 0)
             populateLinkCombo(id);
+        refreshLinkHealth();
         return;
     }
 
@@ -1620,6 +1917,8 @@ void MainWindow::onDeviceSelected(int row)
     setButtonRole(connectButton_,
                   connected ? QStringLiteral("danger") : QStringLiteral("primary"));
     updateStatsLabel();
+    refreshLinkHealth();
+    refreshFaceplate();
     refreshHeader();
 
     appendLog(QStringLiteral("切换到设备 %1").arg(manager_->spec(id).name));
@@ -2390,12 +2689,30 @@ void MainWindow::updateStatsLabel()
         statsLabel_->setText(QStringLiteral("暂无设备"));
         return;
     }
-    if (!device->isConnected()) {
-        statsLabel_->setText(QStringLiteral("未连接：点击上方“连接”后显示实时采样率与统计"));
+    service::DeviceService* selected = currentLink();
+    if (selected == nullptr)
+        selected = device;
+
+    if (!selected->isConnected()) {
+        statsLabel_->setText(selected == device
+            ? QStringLiteral("未连接：点击上方“连接”后显示实时采样率与统计")
+            : QStringLiteral("当前辅助链路未连接：点击上方“连接”后显示链路统计"));
         return;
     }
 
-    const auto& stats = device->stats();
+    const auto& stats = selected->stats();
+    if (selected != device) {
+        // 辅助链路只做命令/测量，不参与波形与采样率统计。
+        pointsLastSecond_ = pointsAdded_;
+        statsLabel_->setText(
+            QStringLiteral("当前链路: %1（辅助链路）\n数据帧: %2\nCRC 错误: %3\n丢块: %4\n接收: %5 KB\n波形与采样率仅显示主链路")
+                .arg(currentLinkId_)
+                .arg(stats.frames)
+                .arg(stats.crcErrors)
+                .arg(stats.dropped)
+                .arg(stats.bytes / 1024.0, 0, 'f', 1));
+        return;
+    }
 
     // 两次刷新之间的新增点数差 ≈ 最近 1 秒的采样点数。
     const std::uint64_t rate = pointsAdded_ - pointsLastSecond_;
@@ -2441,8 +2758,17 @@ void MainWindow::refreshLinkHealth()
     for (int row = 0; row < items.size(); ++row) {
         const service::LinkHealth& health = items.at(row);
 
-        setText(row, 0, health.linkId);
-        setText(row, 1, health.protocol);
+        const bool mainLink = health.linkId == manager_->mainLinkId(currentDeviceId_)
+            || health.role.compare(QStringLiteral("aux"), Qt::CaseInsensitive) != 0;
+        setText(row, 0, QStringLiteral("%1（%2）")
+                            .arg(health.linkId,
+                                 mainLink ? QStringLiteral("主") : QStringLiteral("辅")));
+        const service::LinkSpec linkSpec =
+            manager_->linkSpec(currentDeviceId_, health.linkId);
+        setText(row, 1, linkSpec.id.isEmpty()
+                            ? health.protocol
+                            : QStringLiteral("%1 · %2")
+                                  .arg(health.protocol, linkAddressText(linkSpec)));
         setText(row, 2, health.connected ? QStringLiteral("在线") : QStringLiteral("离线"));
         setText(row, 3, health.lastInboundAgeMs < 0
                        ? QStringLiteral("--")

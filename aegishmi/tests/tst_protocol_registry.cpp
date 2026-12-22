@@ -6,8 +6,8 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 
-#include "service/device_manager.h" // LinkSpec
-#include "service/protocol_registry.h"
+#include "service/device/device_manager.h" // LinkSpec
+#include "service/protocol/protocol_registry.h"
 
 #include <cmath>
 

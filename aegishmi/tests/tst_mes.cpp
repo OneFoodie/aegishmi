@@ -8,9 +8,9 @@
 #include <QTemporaryDir>
 
 #include "core/station_config.h"
-#include "service/bom_verifier.h"
-#include "service/mes_station_checker.h"
-#include "service/mes_uploader.h"
+#include "service/mes/bom_verifier.h"
+#include "service/mes/mes_station_checker.h"
+#include "service/mes/mes_uploader.h"
 #include "storage/system_repository.h"
 #include "storage/test_repository.h"
 

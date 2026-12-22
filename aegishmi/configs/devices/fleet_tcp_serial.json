@@ -1,0 +1,28 @@
+{
+  "devices": [
+    {
+      "id": "dev_dual",
+      "name": "TCP+串口双链路设备",
+      "links": [
+        {
+          "id": "main",
+          "role": "main",
+          "protocol": "custom",
+          "host": "127.0.0.1",
+          "port": 29527,
+          "autoConnect": true,
+          "config": "active.json"
+        },
+        {
+          "id": "aux",
+          "role": "aux",
+          "protocol": "customSerial",
+          "host": "COM10",
+          "baudRate": 115200,
+          "autoConnect": true,
+          "config": "active_serial.json"
+        }
+      ]
+    }
+  ]
+}

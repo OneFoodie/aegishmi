@@ -7,8 +7,8 @@
 #include <QTcpSocket>
 #include <QThread>
 
-#include "service/device_manager.h" // LinkSpec
-#include "service/protocol_registry.h"
+#include "service/device/device_manager.h" // LinkSpec
+#include "service/protocol/protocol_registry.h"
 
 using namespace aegis::service;
 
