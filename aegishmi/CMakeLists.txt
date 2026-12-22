@@ -346,6 +346,8 @@ set(AEGIS_UI_SOURCES
     src/ui/plugin_page.h
     src/ui/probe_page.cpp
     src/ui/probe_page.h
+    src/ui/scsi_storage_panel.cpp
+    src/ui/scsi_storage_panel.h
     src/ui/wafer_map_view.cpp
     src/ui/wafer_map_view.h
     src/ui/shift_page.cpp

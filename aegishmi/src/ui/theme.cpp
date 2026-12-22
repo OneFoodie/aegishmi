@@ -272,6 +272,131 @@ QLabel[role="pageTitle"] { font-size: 17pt; font-weight: 700; color: #0f1b26; }
 QLabel[role="pageSubtitle"] { color: #5b6b7a; font-size: 9.5pt; }
 QWidget[role="contentArea"] { background: #eef1f4; }
 QTabWidget[role="content"]::pane { border: none; background: transparent; }
+/* ---- SCSI 存储节点页面 ---- */
+QLabel[role="scsiTag"] {
+    background: #37474f;
+    color: #ffffff;
+    border-radius: 9px;
+    padding: 2px 9px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+QLabel[role="scsiTitle"] { font-size: 12pt; font-weight: 700; color: #111827; }
+QLabel[role="scsiSub"] {
+    color: #6b7280;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 9pt;
+}
+QLineEdit[role="scsiSub"] {
+    min-height: 0;
+    padding: 0;
+    border: none;
+    border-bottom: 1px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: #6b7280;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 9pt;
+}
+QLineEdit[role="scsiSub"]:focus { border-bottom: 1px solid #37474f; color: #374151; }
+QLabel[role="scsiMetaLabel"] { color: #6b7280; font-size: 9pt; }
+QLabel[role="scsiMetaValue"] {
+    color: #111827;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 9.5pt;
+    font-weight: 600;
+}
+QPushButton[role="scsiLock"] {
+    background: #f8fafc;
+    border: 1px solid #d1d5db;
+    border-radius: 12px;
+    padding: 4px 12px;
+    font-size: 9pt;
+    font-weight: 600;
+    color: #374151;
+}
+QPushButton[role="scsiLock"]:hover { background: #eef1f4; }
+QPushButton[role="scsiLock"][tone="warn"] {
+    border-color: #f0b35a;
+    color: #8a5300;
+    background: #fdf1dc;
+}
+QPushButton[role="scsiTab"] {
+    background: #ffffff;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 9pt;
+    color: #4b5563;
+}
+QPushButton[role="scsiTab"]:hover { background: #f8fafc; border-color: #9ca3af; }
+QPushButton[role="scsiTab"]:checked {
+    background: #eceff1;
+    border-color: #37474f;
+    color: #263238;
+    font-weight: 600;
+}
+QLabel[role="scsiCodeBadge"] {
+    background: #f8fafc;
+    border: 1px solid #e3e7ec;
+    border-radius: 6px;
+    padding: 3px 8px;
+    color: #6b7280;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 8.5pt;
+}
+QLabel[role="scsiCdb"], QLineEdit[role="scsiCdb"] {
+    background: #f8fafc;
+    border: 1px solid #e3e7ec;
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: #263238;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 10pt;
+    font-weight: 600;
+    letter-spacing: 1px;
+    min-height: 0;
+}
+QLineEdit[role="scsiCdb"]:read-only { color: #263238; background: #f8fafc; }
+QLineEdit[role="scsiCdb"]:focus { border: 1px solid #37474f; }
+QFrame[role="scsiDanger"] {
+    border: 1px solid #fca5a5;
+    border-radius: 6px;
+    background: #fef2f2;
+}
+QLabel[role="scsiDangerText"] { color: #b3261e; font-size: 9pt; font-weight: 600; }
+QFrame[role="scsiKv"] {
+    background: #f8fafc;
+    border: 1px solid #e3e7ec;
+    border-radius: 6px;
+}
+QLabel[role="scsiKvLabel"] { color: #6b7280; font-size: 9pt; }
+QLabel[role="scsiKvValue"] {
+    color: #111827;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 9.5pt;
+    font-weight: 600;
+}
+QFrame[role="scsiHexBox"] {
+    background: #f8fafc;
+    border: 1px solid #e3e7ec;
+    border-radius: 6px;
+}
+QLabel[role="scsiHex"] {
+    color: #1f2937;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 9pt;
+}
+QLabel[role="scsiCardTitle"] { font-size: 10.5pt; font-weight: 600; color: #111827; }
+QTreeWidget#scsiCatalogTree {
+    background: #fbfcfd;
+    border: 1px solid #e3e7ec;
+    border-radius: 6px;
+    padding: 2px;
+}
+QTreeWidget#scsiCatalogTree::item { padding: 3px 4px; }
+QTreeWidget#scsiCatalogTree::item:selected { background: #eceff1; color: #263238; }
 QToolTip {
     background: #111827;
     color: #f9fafb;
@@ -393,6 +518,13 @@ QIcon navIcon(const QString& kind, const QColor& color)
         play << QPointF(17, 15) << QPointF(17, 25) << QPointF(26, 20);
         painter.setBrush(color);
         painter.drawPolygon(play);
+        painter.setBrush(Qt::NoBrush);
+    } else if (kind == QLatin1String("storage")) {
+        // 存储设备：硬盘框 + 指示灯
+        painter.drawRoundedRect(QRectF(8, 11, 24, 18), 3, 3);
+        painter.drawLine(QPointF(12, 23), QPointF(25, 23));
+        painter.setBrush(color);
+        painter.drawEllipse(QPointF(27, 16), 1.5, 1.5);
         painter.setBrush(Qt::NoBrush);
     } else if (kind == QLatin1String("probe")) {
         // 晶圆图：3x3 小方格

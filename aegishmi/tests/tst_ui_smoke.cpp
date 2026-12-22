@@ -31,14 +31,19 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QLineEdit>
+#include <QListView>
 #include <QPushButton>
+#include <QLabel>
 #include <QScrollArea>
 #include <QSerialPort>
 #include <QSerialPortInfo>
+#include <QStackedWidget>
+#include <QLineEdit>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QTreeWidget>
 
 #include "protocol/frame.h"
 #include "protocol/frame_codec.h"
@@ -105,6 +110,7 @@ private slots:
     void clicksAllButtons();
     void showsDualLinkDevice();
     void serialReconnectKeepsWaveform();
+    void storageNodeSwitchesRightPanel();
 };
 
 void TstUiSmoke::clicksAllButtons()
@@ -577,6 +583,143 @@ void TstUiSmoke::serialReconnectKeepsWaveform()
 
     sender.stop();
     peer.close();
+}
+
+// “存储设备”作为与“自动测试”同级的导航页：点击左侧导航按钮后显示 SCSI 命令台。
+void TstUiSmoke::storageNodeSwitchesRightPanel()
+{
+    ui::applyTheme(*qApp);
+    QTemporaryDir dataDir;
+    QVERIFY(dataDir.isValid());
+
+    const QString fleetPath = dataDir.filePath(QStringLiteral("fleet_ui.json"));
+    {
+        QFile file(fleetPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(R"({
+          "devices": [{
+            "id": "dev_ui",
+            "name": "界面测试设备",
+            "protocol": "custom",
+            "host": "127.0.0.1",
+            "port": 29529,
+            "autoConnect": false
+          }]
+        })");
+    }
+
+    storage::SystemRepository repository;
+    QString error;
+    QVERIFY2(repository.open(dataDir.filePath(QStringLiteral("aegis.db")), &error),
+             qPrintable(error));
+    security::AuthService auth(&repository);
+    QVERIFY2(auth.seedDefaults(&error), qPrintable(error));
+    QVERIFY2(auth.login(QStringLiteral("admin"), QStringLiteral("admin123"), &error),
+             qPrintable(error));
+
+    qputenv("AEGIS_FLEET_CONFIG", QDir::toNativeSeparators(fleetPath).toUtf8());
+    ui::MainWindow window(&auth, &repository);
+    qunsetenv("AEGIS_FLEET_CONFIG");
+    window.resize(1280, 800);
+    window.show();
+    window.showPage(1);
+    pumpEvents(80);
+
+    auto* tabs = window.findChild<QTabWidget*>();
+    auto* scsiPanel = window.findChild<QWidget*>(QStringLiteral("scsiStoragePanel"));
+    QVERIFY(tabs != nullptr);
+    QVERIFY(scsiPanel != nullptr);
+    QVERIFY2(window.findChild<QPushButton*>(QStringLiteral("storageNodeButton")) == nullptr,
+             "不应再使用设备列表内的存储按钮格式");
+
+    QPushButton* storageNav = nullptr;
+    for (QPushButton* button : window.findChildren<QPushButton*>()) {
+        if (button->property("role").toString() == QLatin1String("nav")
+            && button->text() == QStringLiteral("存储设备")) {
+            storageNav = button;
+            break;
+        }
+    }
+    QVERIFY2(storageNav != nullptr, "左侧导航栏缺少“存储设备”页签");
+    QVERIFY2(storageNav->isVisible(), "左侧“存储设备”导航按钮应可见");
+
+    QTest::mouseClick(storageNav, Qt::LeftButton);
+    pumpEvents(40);
+    QVERIFY(scsiPanel->isVisible());
+
+    auto* executeButton = window.findChild<QPushButton*>(QStringLiteral("scsiExecuteButton"));
+    auto* statusPill = window.findChild<QLabel*>(QStringLiteral("scsiStatusPill"));
+    QVERIFY(executeButton != nullptr);
+    QVERIFY(statusPill != nullptr);
+    QCOMPARE(statusPill->text(), QStringLiteral("READY · 待执行"));
+    QTest::mouseClick(executeButton, Qt::LeftButton);
+    QVERIFY2(pumpUntil([&] { return statusPill->text() != QStringLiteral("READY · 待执行"); }, 4000),
+             "SCSI INQUIRY 未返回结果");
+    qInfo().noquote() << "SCSI execute status:" << statusPill->text();
+    QVERIFY2(statusPill->text().startsWith(QStringLiteral("GOOD"))
+                 || statusPill->text().contains(QStringLiteral("ERROR"))
+                 || statusPill->text().contains(QStringLiteral("CHECK")),
+             qPrintable(statusPill->text()));
+
+    // 原始 CDB 模式：手动编辑 CDB 并发送 INQUIRY。
+    auto* catalogTree = window.findChild<QTreeWidget*>(QStringLiteral("scsiCatalogTree"));
+    auto* cdbEdit = window.findChild<QLineEdit*>(QStringLiteral("scsiCdbLabel"));
+    QVERIFY(catalogTree != nullptr);
+    QVERIFY(cdbEdit != nullptr);
+    QTreeWidgetItem* rawItem = nullptr;
+    for (int i = 0; i < catalogTree->topLevelItemCount() && rawItem == nullptr; ++i) {
+        QTreeWidgetItem* category = catalogTree->topLevelItem(i);
+        for (int j = 0; j < category->childCount(); ++j) {
+            if (category->child(j)->text(0) == QStringLiteral("原始 CDB 执行")) {
+                rawItem = category->child(j);
+                break;
+            }
+        }
+    }
+    QVERIFY2(rawItem != nullptr, "命令集中缺少“原始 CDB 执行”");
+    catalogTree->setCurrentItem(rawItem);
+    pumpEvents(30);
+    QVERIFY(!cdbEdit->isReadOnly());
+    cdbEdit->setText(QStringLiteral("12 00 00 00 60 00"));
+    QCOMPARE(statusPill->text(), QStringLiteral("READY · 待执行"));
+    QTest::mouseClick(executeButton, Qt::LeftButton);
+    QVERIFY2(pumpUntil([&] { return statusPill->text() != QStringLiteral("READY · 待执行"); }, 4000),
+             "原始 CDB 执行未返回结果");
+    qInfo().noquote() << "SCSI raw CDB status:" << statusPill->text();
+    QVERIFY2(statusPill->text().startsWith(QStringLiteral("GOOD"))
+                 || statusPill->text().contains(QStringLiteral("ERROR"))
+                 || statusPill->text().contains(QStringLiteral("CHECK")),
+             qPrintable(statusPill->text()));
+
+    // 安全策略：RAW DATA OUT 必须被拦截，不能向真实设备发送修改类 CDB。
+    auto* directionCombo = window.findChild<QComboBox*>(QStringLiteral("scsiDirectionCombo"));
+    QVERIFY(directionCombo != nullptr);
+    directionCombo->setCurrentIndex(directionCombo->findData(2));
+    pumpEvents(30);
+    QTest::mouseClick(executeButton, Qt::LeftButton);
+    QVERIFY2(pumpUntil([&] { return statusPill->text().contains(QStringLiteral("BLOCKED")); }, 2000),
+             qPrintable(statusPill->text()));
+
+    // 内置 WRITE(10) 同样禁止执行，执行按钮应禁用。
+    QTreeWidgetItem* writeItem = nullptr;
+    for (int i = 0; i < catalogTree->topLevelItemCount() && writeItem == nullptr; ++i) {
+        QTreeWidgetItem* category = catalogTree->topLevelItem(i);
+        for (int j = 0; j < category->childCount(); ++j) {
+            if (category->child(j)->text(0) == QStringLiteral("WRITE(10)")) {
+                writeItem = category->child(j);
+                break;
+            }
+        }
+    }
+    QVERIFY(writeItem != nullptr);
+    catalogTree->setCurrentItem(writeItem);
+    pumpEvents(30);
+    QVERIFY(!executeButton->isEnabled());
+    QVERIFY(statusPill->text().contains(QStringLiteral("BLOCKED")));
+
+    tabs->setCurrentIndex(0);
+    pumpEvents(30);
+    QVERIFY(!scsiPanel->isVisible());
 }
 
 int main(int argc, char* argv[])

@@ -66,6 +66,7 @@ class PluginPage;    // 插件管理（见 plugin_page.h）
 class ProbePage;      // 探针台监控页（见 probe_page.h）
 class ShiftPage;     // 班组与交接班（见 shift_page.h）
 class UserPage;      // 用户管理（见 user_page.h）
+class ScsiStoragePanel; // SCSI 存储节点右侧工作台（见 scsi_storage_panel.h）
 
 // =============================================================================
 // MainWindow —— 上位机主界面
@@ -172,6 +173,7 @@ private:
         TabMonitor,
         TabProbe,
         TabTest,
+        TabStorage,
         TabHistory,
         TabTrend,
         TabSpc,
@@ -264,6 +266,7 @@ private:
     QPlainTextEdit* logView_ = nullptr;
 
     // ---- 右侧波形区 ----
+    ScsiStoragePanel* scsiStoragePanel_ = nullptr; // “存储设备”独立页面
     WaveformView* waveform_ = nullptr;
 
     // ---- 刷新与统计 ----

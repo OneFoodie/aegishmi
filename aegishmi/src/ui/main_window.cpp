@@ -20,6 +20,7 @@
 #include "ui/history_page.h"         // 历史记录页
 #include "ui/login_dialog.h"         // 切换用户
 #include "ui/plugin_page.h"           // 插件管理
+#include "ui/scsi_storage_panel.h"    // SCSI 存储节点右侧工作台
 #include "ui/shift_page.h"           // 班组与交接班
 #include "ui/spc_page.h"             // SPC 控制图
 #include "ui/test_page.h"            // 自动测试页
@@ -72,6 +73,7 @@
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QTabBar>
@@ -535,6 +537,16 @@ void MainWindow::buildUi()
     testPage_ = new TestPage(repository_, auth_, stationConfig_, this);
     tabs_->addTab(testPage_, tr("自动测试"));
 
+    // 存储设备页：本机 SCSI 命令台、透传结果与最近命令，独立页面与自动测试同级。
+    auto* storagePage = new QWidget();
+    auto* storageLayout = new QVBoxLayout(storagePage);
+    storageLayout->setContentsMargins(12, 12, 12, 12);
+    storageLayout->setSpacing(0);
+    scsiStoragePanel_ = new ScsiStoragePanel(this);
+    connect(scsiStoragePanel_, &ScsiStoragePanel::logMessage, this, &MainWindow::appendLog);
+    storageLayout->addWidget(scsiStoragePanel_);
+    tabs_->addTab(storagePage, tr("存储设备"));
+
     historyPage_ = new HistoryPage(repository_, auth_, stationConfig_, this);
     tabs_->addTab(historyPage_, tr("历史"));
 
@@ -679,6 +691,7 @@ void MainWindow::retranslateUi()
         tabs_->setTabText(TabMonitor, tr("监控"));
         tabs_->setTabText(TabProbe, tr("探针台"));
         tabs_->setTabText(TabTest, tr("自动测试"));
+        tabs_->setTabText(TabStorage, tr("存储设备"));
         tabs_->setTabText(TabHistory, tr("历史"));
         tabs_->setTabText(TabTrend, tr("趋势"));
         tabs_->setTabText(TabSpc, tr("SPC"));
@@ -696,6 +709,7 @@ void MainWindow::retranslateUi()
         tabs_->setTabToolTip(TabMonitor, tr("设备连接、实时波形、链路健康、捕获/点检/报文诊断、运行日志"));
         tabs_->setTabToolTip(TabProbe, tr("2D 晶圆图、点位判定、卡盘温度、接触电阻与探针事件"));
         tabs_->setTabToolTip(TabTest, tr("加载/编辑方案、SN 与料号校验、执行测试与单步调试"));
+        tabs_->setTabToolTip(TabStorage, tr("本机 SCSI 存储设备：命令透传、执行结果与最近命令"));
         tabs_->setTabToolTip(TabHistory, tr("按 SN/工单/方案/判定检索，导出 PDF/CSV"));
         tabs_->setTabToolTip(TabTrend, tr("秒级 min/max 包络与平均值曲线"));
         tabs_->setTabToolTip(TabSpc, tr("Cp/Cpk 与控制图判异"));
@@ -748,7 +762,7 @@ QWidget* MainWindow::createNavigationRail()
 
     // 与页签顺序一一对应；文字统一在 syncNavigation 里跟随页签文案（支持多语言）。
     const char* const iconKinds[] = {
-        "production", "monitor", "probe", "test", "history", "trend",
+        "production", "monitor", "probe", "test", "storage", "history", "trend",
         "spc", "shift", "plugin", "alarm", "audit", "user",
     };
     const int kindCount = static_cast<int>(sizeof(iconKinds) / sizeof(iconKinds[0]));
@@ -819,6 +833,7 @@ void MainWindow::updatePageHeader(int index)
         QStringLiteral("设备连接、实时波形、链路健康与诊断工具"),
         QStringLiteral("晶圆图、点位判定与探针接触状态"),
         QStringLiteral("方案加载、SN/料号校验、执行与单步调试"),
+        QStringLiteral("本机 SCSI 存储设备：命令透传、结果与最近命令"),
         QStringLiteral("按 SN/工单/方案检索历史结果并导出报告"),
         QStringLiteral("秒级趋势包络与多通道对比"),
         QStringLiteral("Cp/Cpk 与控制图判异"),
@@ -1147,6 +1162,7 @@ QWidget* MainWindow::createMonitorPage()
     connect(discoverButton_, &QPushButton::clicked, this, &MainWindow::discoverDevices);
     deviceModel_ = new DeviceListModel(this);
     deviceListView_ = new QListView();
+    deviceListView_->setObjectName(QStringLiteral("deviceListView"));
     deviceListView_->setModel(deviceModel_);
     deviceListView_->setUniformItemSizes(true);
     deviceListView_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -1917,6 +1933,7 @@ void MainWindow::onDeviceSelected(int row)
     const QString id = deviceModel_->deviceIdAt(row);
     if (id.isEmpty())
         return;
+
     if (id == currentDeviceId_) {
         if (linkCombo_ != nullptr && linkCombo_->count() == 0)
             populateLinkCombo(id);
