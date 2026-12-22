@@ -242,6 +242,7 @@ private:
     QLabel* statusLabel_ = nullptr;
     QLabel* statsLabel_ = nullptr;
     QTableWidget* linkHealthTable_ = nullptr; // 链路健康面板（EQ-06 收尾）
+    QHash<QString, qint64> linkLastLatency_;  // 各链路最后在线延迟（离线后冻结显示）
 
     // ---- 顶部常驻状态条（借鉴 WinCC/Ignition 的全局状态与报警横幅）----
     QLabel* onlineChip_ = nullptr;   // 链路在线数

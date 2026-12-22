@@ -198,6 +198,8 @@ signals:
     void deviceLog(const QString& id, const QString& linkId, const QString& message);
     // 某台设备每秒的波形摘要（趋势存储用，只取主链路）。
     void deviceSummaryReady(const QString& id, const aegis::service::DeviceSummary& summary);
+    // 即将销毁旧设备/链路：界面先解除对 DeviceService 的裸指针引用，避免悬空访问。
+    void fleetAboutToReload();
     // 设备清单加载完成（界面据此刷新列表）。
     void fleetLoaded();
     // connectAll 的错峰连接进度：已完成（成功+失败）/ 总数 / 失败数。

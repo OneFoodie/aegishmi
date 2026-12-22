@@ -58,6 +58,9 @@ public:
     // 清空所有曲线数据（断线重连时调用）。
     void clearData();
 
+    // 当前是否已有可绘制数据（用于界面状态与自动化验证）。
+    bool hasData() const { return hasData_; }
+
 protected:
     // Qt 的重绘入口：窗口需要刷新时由框架调用。
     void paintEvent(QPaintEvent* event) override;

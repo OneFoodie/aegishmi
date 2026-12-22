@@ -32,15 +32,21 @@
 #include <QFileInfo>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QSerialPort>
+#include <QSerialPortInfo>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
 
+#include "protocol/frame.h"
+#include "protocol/frame_codec.h"
 #include "security/auth_service.h"
 #include "storage/system_repository.h"
 #include "ui/main_window.h"
 #include "ui/theme.h"
+#include "ui/waveform_view.h"
 
 using namespace aegis;
 
@@ -79,6 +85,17 @@ void pumpEvents(int ms)
         QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
 }
 
+// 在事件循环中轮询等待条件成立，避免使用阻塞 sleep 卡住串口/网络事件。
+template <typename Predicate>
+bool pumpUntil(Predicate predicate, int timeoutMs)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (!predicate() && timer.elapsed() < timeoutMs)
+        pumpEvents(10);
+    return predicate();
+}
+
 } // namespace
 
 class TstUiSmoke : public QObject {
@@ -87,6 +104,7 @@ class TstUiSmoke : public QObject {
 private slots:
     void clicksAllButtons();
     void showsDualLinkDevice();
+    void serialReconnectKeepsWaveform();
 };
 
 void TstUiSmoke::clicksAllButtons()
@@ -157,6 +175,24 @@ void TstUiSmoke::clicksAllButtons()
                             .arg(tabs->currentIndex())
                             .arg(pageIndex);
             continue;
+        }
+
+        // 监控页：左侧信息栏与右侧波形区域必须保持明确间距，不能重叠。
+        if (pageIndex == 1) {
+            auto* leftScroll = page->findChild<QScrollArea*>(QStringLiteral("monitorLeftScroll"));
+            auto* waveform = page->findChild<QWidget*>(QStringLiteral("waveformView"));
+            QVERIFY2(leftScroll != nullptr && waveform != nullptr,
+                     "监控页缺少左侧信息栏或波形控件");
+            const QRect leftRect(leftScroll->mapTo(page, QPoint(0, 0)), leftScroll->size());
+            const QRect waveRect(waveform->mapTo(page, QPoint(0, 0)), waveform->size());
+            const int gap = waveRect.left() - leftRect.right() - 1;
+            QVERIFY2(gap >= 12,
+                     qPrintable(QStringLiteral("左侧信息栏与波形重叠或间距不足：gap=%1（left=%2..%3, wave=%4..%5）")
+                                    .arg(gap)
+                                    .arg(leftRect.left())
+                                    .arg(leftRect.right())
+                                    .arg(waveRect.left())
+                                    .arg(waveRect.right())));
         }
 
         // 行相关按钮（导出/重置口令/改角色等）需要选中一行才可用：像真人一样
@@ -413,6 +449,134 @@ void TstUiSmoke::showsDualLinkDevice()
     QCOMPARE(linkHealth->rowCount(), 1);
     QCOMPARE(QFileInfo(fleetCombo->currentData().toString()).absoluteFilePath(),
              QFileInfo(singlePath).absoluteFilePath());
+
+    // 再切回双链路并再次切回单链路：反复销毁/重建 DeviceService 时页面不能访问悬空指针。
+    const int dualIndex = fleetCombo->findData(QFileInfo(dualPath).absoluteFilePath());
+    QVERIFY(dualIndex >= 0);
+    fleetCombo->setCurrentIndex(dualIndex);
+    pumpEvents(50);
+    QCOMPARE(linkCombo->count(), 2);
+    QCOMPARE(linkHealth->rowCount(), 2);
+    const int singleAgainIndex =
+        fleetCombo->findData(QFileInfo(singlePath).absoluteFilePath());
+    QVERIFY(singleAgainIndex >= 0);
+    fleetCombo->setCurrentIndex(singleAgainIndex);
+    pumpEvents(50);
+    QCOMPARE(linkCombo->count(), 1);
+    QCOMPARE(linkHealth->rowCount(), 1);
+}
+
+// 串口链路断开重连后右侧波形必须继续刷新（需要 com0com COM10 <-> COM11）。
+void TstUiSmoke::serialReconnectKeepsWaveform()
+{
+    bool hasCom10 = false;
+    bool hasCom11 = false;
+    for (const QSerialPortInfo& info : QSerialPortInfo::availablePorts()) {
+        if (info.portName().compare(QStringLiteral("COM10"), Qt::CaseInsensitive) == 0)
+            hasCom10 = true;
+        if (info.portName().compare(QStringLiteral("COM11"), Qt::CaseInsensitive) == 0)
+            hasCom11 = true;
+    }
+    if (!hasCom10 || !hasCom11)
+        QSKIP("需要 com0com COM10 <-> COM11 虚拟串口对");
+
+    ui::applyTheme(*qApp);
+    QTemporaryDir dataDir;
+    QVERIFY(dataDir.isValid());
+
+    const QString fleetPath = dataDir.filePath(QStringLiteral("fleet_serial.json"));
+    {
+        QFile file(fleetPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(R"({
+          "devices": [{
+            "id": "dev_serial",
+            "name": "串口波形设备",
+            "protocol": "customSerial",
+            "host": "COM10",
+            "baudRate": 115200,
+            "autoConnect": false
+          }]
+        })");
+    }
+
+    storage::SystemRepository repository;
+    QString error;
+    QVERIFY2(repository.open(dataDir.filePath(QStringLiteral("aegis.db")), &error),
+             qPrintable(error));
+    security::AuthService auth(&repository);
+    QVERIFY2(auth.seedDefaults(&error), qPrintable(error));
+    QVERIFY2(auth.login(QStringLiteral("admin"), QStringLiteral("admin123"), &error),
+             qPrintable(error));
+
+    qputenv("AEGIS_FLEET_CONFIG", QDir::toNativeSeparators(fleetPath).toUtf8());
+    ui::MainWindow window(&auth, &repository);
+    qunsetenv("AEGIS_FLEET_CONFIG");
+    window.resize(1280, 800);
+    window.show();
+    window.showPage(1); // 监控页
+    pumpEvents(100);
+
+    auto* connectButton = window.findChild<QPushButton*>(QStringLiteral("connectButton"));
+    auto* waveform = window.findChild<ui::WaveformView*>(QStringLiteral("waveformView"));
+    QVERIFY(connectButton != nullptr);
+    QVERIFY(waveform != nullptr);
+    QCOMPARE(connectButton->text(), QStringLiteral("连接"));
+
+    // 先发起连接让上位机打开 COM10，再打开对端 COM11 发数据。
+    QTest::mouseClick(connectButton, Qt::LeftButton);
+    QVERIFY2(pumpUntil([&] { return connectButton->text() == QStringLiteral("断开"); }, 4000),
+             qPrintable(connectButton->text()));
+
+    QSerialPort peer;
+    peer.setPortName(QStringLiteral("COM11"));
+    peer.setBaudRate(115200);
+    peer.setDataBits(QSerialPort::Data8);
+    peer.setParity(QSerialPort::NoParity);
+    peer.setStopBits(QSerialPort::OneStop);
+    peer.setFlowControl(QSerialPort::NoFlowControl);
+    if (!peer.open(QIODevice::ReadWrite))
+        QSKIP("COM11 被占用或无法打开，跳过串口波形用例");
+
+    QTimer sender;
+    sender.setTimerType(Qt::PreciseTimer);
+    sender.setInterval(10);
+    int seq = 0;
+    std::uint32_t timestampMs = 0;
+    connect(&sender, &QTimer::timeout, &peer, [&] {
+        protocol::Frame frame;
+        frame.type = protocol::FrameType::Data;
+        frame.seq = static_cast<std::uint16_t>(seq++);
+        std::vector<std::int16_t> samples(6, static_cast<std::int16_t>(100 + (seq & 0xFF)));
+        frame.payload = protocol::encodeDataPayload(timestampMs, samples.data(),
+                                                    samples.size());
+        timestampMs += 10;
+        const std::vector<std::uint8_t> bytes = protocol::FrameCodec::encode(frame);
+        peer.write(reinterpret_cast<const char*>(bytes.data()),
+                   static_cast<qint64>(bytes.size()));
+    });
+    sender.start();
+
+    QVERIFY2(pumpUntil([&] { return waveform->hasData(); }, 4000),
+             "串口首次连接后波形未收到数据");
+
+    // 主动断开 -> 重新连接，重复两轮：每轮重连后波形都必须恢复刷新。
+    for (int cycle = 1; cycle <= 2; ++cycle) {
+        QTest::mouseClick(connectButton, Qt::LeftButton);
+        QVERIFY2(pumpUntil([&] { return connectButton->text() == QStringLiteral("连接"); }, 4000),
+                 qPrintable(QStringLiteral("第 %1 次断开超时").arg(cycle)));
+        QVERIFY2(pumpUntil([&] { return !waveform->hasData(); }, 2000),
+                 qPrintable(QStringLiteral("第 %1 次断开后波形未清空").arg(cycle)));
+
+        QTest::mouseClick(connectButton, Qt::LeftButton);
+        QVERIFY2(pumpUntil([&] { return connectButton->text() == QStringLiteral("断开"); }, 4000),
+                 qPrintable(QStringLiteral("第 %1 次重连超时").arg(cycle)));
+        QVERIFY2(pumpUntil([&] { return waveform->hasData(); }, 4000),
+                 qPrintable(QStringLiteral("第 %1 次重连后波形未恢复刷新").arg(cycle)));
+    }
+
+    sender.stop();
+    peer.close();
 }
 
 int main(int argc, char* argv[])

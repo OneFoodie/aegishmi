@@ -413,6 +413,8 @@ bool DeviceManager::readFleet(const QString& path, QVector<FleetDevice>* devices
 
 bool DeviceManager::loadFleet(const QString& path, QString* error)
 {
+    // 先通知界面解除对旧 DeviceService 的引用，再销毁旧设备。
+    emit fleetAboutToReload();
     // 重新加载前先释放旧设备（会停止/释放通信线程）。
     for (Entry& entry : entries_)
         removeEntry(entry);
@@ -474,6 +476,9 @@ bool DeviceManager::reloadFleet(QString* error)
     QVector<FleetDevice> devices;
     if (!readFleet(fleetPath_, &devices, error))
         return false; // 半写入/格式错误：保留旧配置
+
+    // 即将按 id 增改删链路，先让界面解除可能指向旧服务的引用。
+    emit fleetAboutToReload();
 
     QSet<QString> incoming;
     for (const FleetDevice& device : devices)

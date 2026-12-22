@@ -58,6 +58,7 @@ void SerialTransport::open(const QString& portName, int baudRate)
     port_->setParity(QSerialPort::NoParity);  // 无校验；工业设备也常见偶校验 Even
     port_->setStopBits(QSerialPort::OneStop); // 1 位停止位
     port_->setFlowControl(QSerialPort::NoFlowControl); // 无流控（不用 RTS/CTS）
+    port_->clearError(); // 清除上次断开/打开失败留下的错误状态，避免影响重连
 
     // open 成功返回 true；失败时用 errorString() 给出原因（端口被占用/不存在等）。
     if (port_->open(QIODevice::ReadWrite)) {

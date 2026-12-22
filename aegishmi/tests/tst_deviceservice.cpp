@@ -6,6 +6,8 @@
 #include <QFile>
 #include <QHash>
 #include <QHostAddress>
+#include <QSerialPort>
+#include <QSerialPortInfo>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -341,6 +343,7 @@ private slots:
     void loadsFleetWithLinksAndLegacy();
     void loadsCustomSerialAsLegacy();
     void switchesCustomTcpAndSerialLink();
+    void serialReconnectReceivesData();
     void reloadFleetDiffs();
     void emitsSecondSummaries();
     void engineRunsFlowEndToEnd();
@@ -834,6 +837,86 @@ void TstDeviceService::switchesCustomTcpAndSerialLink()
     QVERIFY(tcpAgain->isEngineProxy());
     QCOMPARE(manager->linkSpec(QStringLiteral("switch"), QStringLiteral("main")).protocol,
              QStringLiteral("custom"));
+}
+
+// 串口断开重连回归（需要 com0com COM10 <-> COM11 虚拟串口对；无虚拟串口时跳过）：
+// 正常连接 → 主动断开 → 重新连接，循环多次，每次重连后都必须继续收到新的 DATA 帧。
+void TstDeviceService::serialReconnectReceivesData()
+{
+    bool hasCom10 = false;
+    bool hasCom11 = false;
+    for (const QSerialPortInfo& info : QSerialPortInfo::availablePorts()) {
+        if (info.portName().compare(QStringLiteral("COM10"), Qt::CaseInsensitive) == 0)
+            hasCom10 = true;
+        if (info.portName().compare(QStringLiteral("COM11"), Qt::CaseInsensitive) == 0)
+            hasCom11 = true;
+    }
+    if (!hasCom10 || !hasCom11)
+        QSKIP("需要 com0com COM10 <-> COM11 虚拟串口对");
+
+    auto device = std::make_unique<service::DeviceService>(
+        nullptr, core::DeviceConfig::make(6));
+    QStringList logs;
+    QObject::connect(device.get(), &service::DeviceService::logMessage, this,
+                     [&logs](const QString& message) { logs.append(message); });
+
+    // 先打开上位机端 COM10，再打开对端 COM11（com0com 要求的启动顺序）。
+    device->connectCustomSerial(QStringLiteral("COM10"), 115200);
+    if (!waitUntil([&] { return device->isConnected(); }, 3000))
+        QSKIP("COM10 被占用或无法打开，跳过串口重连用例");
+
+    QSerialPort peer;
+    peer.setPortName(QStringLiteral("COM11"));
+    peer.setBaudRate(115200);
+    peer.setDataBits(QSerialPort::Data8);
+    peer.setParity(QSerialPort::NoParity);
+    peer.setStopBits(QSerialPort::OneStop);
+    peer.setFlowControl(QSerialPort::NoFlowControl);
+    if (!peer.open(QIODevice::ReadWrite))
+        QSKIP("COM11 被占用或无法打开，跳过串口重连用例");
+
+    core::ChunkRingBuffer* ring = device->ring();
+    QVERIFY(ring != nullptr);
+
+    QTimer sender;
+    sender.setTimerType(Qt::PreciseTimer);
+    sender.setInterval(10);
+    int seq = 0;
+    std::uint32_t timestampMs = 0;
+    QObject::connect(&sender, &QTimer::timeout, &peer, [&] {
+        protocol::Frame frame;
+        frame.type = protocol::FrameType::Data;
+        frame.seq = static_cast<std::uint16_t>(seq++);
+        std::vector<std::int16_t> samples(6, static_cast<std::int16_t>(100 + (seq & 0xFF)));
+        frame.payload = protocol::encodeDataPayload(timestampMs, samples.data(),
+                                                    samples.size());
+        timestampMs += 10;
+        const std::vector<std::uint8_t> bytes = protocol::FrameCodec::encode(frame);
+        peer.write(reinterpret_cast<const char*>(bytes.data()),
+                   static_cast<qint64>(bytes.size()));
+    });
+    sender.start();
+
+    QVERIFY2(waitUntil([&] { return ring->size() > 0; }, 3000),
+             "串口首次连接未收到数据");
+    ring->clear();
+
+    for (int cycle = 1; cycle <= 3; ++cycle) {
+        device->disconnectDevice();
+        QVERIFY2(waitUntil([&] { return !device->isConnected(); }, 3000),
+                 qPrintable(QStringLiteral("第 %1 次断开超时").arg(cycle)));
+        ring->clear();
+        QTest::qWait(60);
+
+        device->connectCustomSerial(QStringLiteral("COM10"), 115200);
+        QVERIFY2(waitUntil([&] { return device->isConnected(); }, 4000),
+                 qPrintable(QStringLiteral("第 %1 次重连超时：%2")
+                                .arg(cycle)
+                                .arg(logs.mid(qMax(0, logs.size() - 3)).join(QLatin1Char('|')))));
+        QVERIFY2(waitUntil([&] { return ring->size() > 0; }, 3000),
+                 qPrintable(QStringLiteral("第 %1 次重连后未收到新数据").arg(cycle)));
+        ring->clear();
+    }
 }
 
 // =============================================================================

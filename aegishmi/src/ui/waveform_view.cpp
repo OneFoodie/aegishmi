@@ -62,8 +62,8 @@ constexpr int kMaxLegendChannels = 8;
 WaveformView::WaveformView(QWidget* parent)
     : QWidget(parent)
 {
-    // 让控件随窗口拉伸，并保证一个最小可读尺寸。
-    setMinimumSize(640, 360);
+    // 让控件随窗口拉伸，并保证一个最小可读尺寸（不超过小屏/高 DPI 下的可用宽度）。
+    setMinimumSize(420, 280);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
     // 不透明绘制：跳过 Qt 默认的背景擦除，减少一次全控件填充。
@@ -107,10 +107,25 @@ void WaveformView::appendChunk(double startSec, const std::int16_t* interleaved,
     if (channelCount_ <= 0)
         return;
 
+    const double rate = std::max(1, sampleRateHz);
+    const double chunkEnd = startSec + static_cast<double>(pointCount - 1) / rate;
+    // 断开重连/设备重启后，时间戳可能从 0 重新开始。若不重置旧曲线，
+    // 新点会落在旧时间窗口之外，界面看起来停止刷新。
+    if (hasData_ && chunkEnd + 0.5 < lastTimeSec_) {
+        for (auto& channel : channels_)
+            channel.clear();
+        currentBucket_ = -1;
+        hasData_ = false;
+        lastTimeSec_ = 0.0;
+        cursorActive_ = false;
+        cursorAX_ = -1.0;
+        cursorBX_ = -1.0;
+        update();
+    }
+
     // 一个像素对应一个时间桶：窗口秒数 / 绘图区像素宽度。
     const int plotWidth = std::max(100, width() - kLeftMargin - kRightMargin);
     bucketSec_ = std::max(1.0e-6, windowSec_ / plotWidth);
-    const double rate = std::max(1, sampleRateHz);
 
     for (int i = 0; i < pointCount; ++i) {
         const double t = startSec + static_cast<double>(i) / rate;

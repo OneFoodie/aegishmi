@@ -266,6 +266,16 @@ MainWindow::MainWindow(security::AuthService* auth,
     // 1) 多设备管理器：读取 configs/devices/fleet.json（缺失时退化为 1 台默认设备）。
     //    每台设备内部都有自己的通信线程与环形缓冲。
     manager_ = new service::DeviceManager(this);
+    // 清单重载/切换会销毁旧 DeviceService：先让页面解除裸指针绑定，避免悬空访问崩溃。
+    connect(manager_, &service::DeviceManager::fleetAboutToReload, this, [this] {
+        if (testPage_ != nullptr)
+            testPage_->setDevice(nullptr, QString());
+        if (probePage_ != nullptr)
+            probePage_->setDevice(nullptr);
+        currentDeviceId_.clear();
+        currentLinkId_.clear();
+        linkLastLatency_.clear();
+    });
     QString fleetError;
     manager_->loadFleet(QString(), &fleetError);
 
@@ -1041,8 +1051,8 @@ QWidget* MainWindow::createMonitorPage()
     auto* page = new QWidget();
     auto* root = new QHBoxLayout(page);
     auto* left = new QVBoxLayout();
-    left->setContentsMargins(2, 2, 2, 2);
-    left->setSpacing(6);
+    left->setContentsMargins(6, 4, 10, 4);
+    left->setSpacing(7);
 
     // ---- 当前用户（角色决定可用操作）----
     auto* userRow = new QHBoxLayout();
@@ -1052,6 +1062,8 @@ QWidget* MainWindow::createMonitorPage()
     switchUserButton_->setToolTip(QStringLiteral("退出当前账号并切换到其他用户（测试运行中不可切换）"));
     // 语言切换（SY-06）：立即生效，选择会记住。
     languageCombo_ = new QComboBox();
+    languageCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    languageCombo_->setMinimumContentsLength(4);
     for (const core::LanguageOption& option : core::LanguageManager::availableLanguages())
         languageCombo_->addItem(option.displayName, option.code);
     languageCombo_->setCurrentIndex(
@@ -1076,6 +1088,8 @@ QWidget* MainWindow::createMonitorPage()
     fleetRow->addWidget(fleetLabel_);
     fleetCombo_ = new QComboBox();
     fleetCombo_->setObjectName(QStringLiteral("fleetCombo"));
+    fleetCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    fleetCombo_->setMinimumContentsLength(10);
     fleetCombo_->setToolTip(QStringLiteral(
         "选择设备清单（configs/devices/fleet*.json）。\n"
         "每个清单可包含多台设备及其主/辅链路；切换后自动重新加载并连接 autoConnect 链路。"));
@@ -1155,8 +1169,10 @@ QWidget* MainWindow::createMonitorPage()
     linkRow->addWidget(linkLabel_);
     linkCombo_ = new QComboBox();
     linkCombo_->setObjectName(QStringLiteral("linkCombo"));
+    linkCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    linkCombo_->setMinimumContentsLength(10);
     linkCombo_->setToolTip(QStringLiteral(
-        "一台设备可配置主/辅多条链路：主链路负责波形与摘要，辅助链路只做命令/测量。\n"
+        "一台设备可配置主/辅多条链路：右侧波形显示当前选中的链路，主链路同时负责摘要。\n"
         "连接/断开只作用于当前选中的链路。"));
     linkRow->addWidget(linkCombo_, 1);
     left->addLayout(linkRow);
@@ -1166,6 +1182,12 @@ QWidget* MainWindow::createMonitorPage()
                     return;
                 currentLinkId_ = linkCombo_->itemData(index).toString();
                 applySpecToControls(currentDeviceId_);
+                // 切换链路后波形切换数据源：清空旧曲线与计数，重新从该链路接收。
+                waveform_->clearData();
+                applyChannelLimits(manager_->link(currentDeviceId_, currentLinkId_));
+                resetCapture();
+                pointsAdded_ = 0;
+                pointsLastSecond_ = 0;
                 const service::DeviceService* service =
                     manager_->link(currentDeviceId_, currentLinkId_);
                 const bool connected = service != nullptr && service->isConnected();
@@ -1176,7 +1198,10 @@ QWidget* MainWindow::createMonitorPage()
                                                   : QStringLiteral("连接"));
                 setButtonRole(connectButton_,
                               connected ? QStringLiteral("danger") : QStringLiteral("primary"));
+                updateStatsLabel();
+                refreshLinkHealth();
                 refreshFaceplate();
+                refreshHeader();
             });
     left->addSpacing(6);
 
@@ -1188,6 +1213,8 @@ QWidget* MainWindow::createMonitorPage()
 
     protocolCombo_ = new QComboBox();
     protocolCombo_->setObjectName(QStringLiteral("protocolCombo"));
+    protocolCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    protocolCombo_->setMinimumContentsLength(10);
     protocolCombo_->addItem(QStringLiteral("自定义协议 (TCP)"), 0);
     protocolCombo_->addItem(QStringLiteral("Modbus TCP"), 1);
     protocolCombo_->addItem(QStringLiteral("Modbus RTU (串口)"), 2);
@@ -1200,6 +1227,8 @@ QWidget* MainWindow::createMonitorPage()
     hostEdit_ = new QLineEdit(QStringLiteral("127.0.0.1"));
     hostEdit_->setObjectName(QStringLiteral("hostEdit"));
     serialPortCombo_ = new QComboBox();
+    serialPortCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    serialPortCombo_->setMinimumContentsLength(8);
     serialPortCombo_->setEnabled(false);
     refreshSerialPorts();
     connect(serialPortCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
@@ -1331,6 +1360,7 @@ QWidget* MainWindow::createMonitorPage()
 
     // ---- 操作与状态：连接按钮是主操作，状态用颜色胶囊表达 ----
     connectButton_ = makeButton(QStringLiteral("连接"), QStringLiteral("primary"));
+    connectButton_->setObjectName(QStringLiteral("connectButton"));
     connectButton_->setToolTip(QStringLiteral(
         "连接当前选中的设备/链路。已连接时按钮变为“断开”。"));
     statusLabel_ = new QLabel(QStringLiteral("未连接"));
@@ -1355,8 +1385,12 @@ QWidget* MainWindow::createMonitorPage()
         {QStringLiteral("链路"), QStringLiteral("协议 / 地址"), QStringLiteral("状态"),
          QStringLiteral("延迟"), QStringLiteral("帧数")});
     linkHealthTable_->verticalHeader()->setVisible(false);
+    // 列宽自适应左栏：协议/地址列占剩余宽度并省略过长文本，避免撑宽左栏压到右侧波形。
     linkHealthTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    linkHealthTable_->horizontalHeader()->setStretchLastSection(true);
+    linkHealthTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    linkHealthTable_->horizontalHeader()->setStretchLastSection(false);
+    linkHealthTable_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    linkHealthTable_->setTextElideMode(Qt::ElideRight);
     linkHealthTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     linkHealthTable_->setSelectionMode(QAbstractItemView::NoSelection);
     linkHealthTable_->setMaximumHeight(96);
@@ -1365,7 +1399,7 @@ QWidget* MainWindow::createMonitorPage()
         "帧数：本次连接累计解析的数据帧数"));
     linkHealthTable_->horizontalHeaderItem(2)->setToolTip(QStringLiteral("绿色=在线，红色=离线"));
     linkHealthTable_->horizontalHeaderItem(3)->setToolTip(
-        QStringLiteral("最近一次入站数据距今的毫秒数；-- 表示本次连接还没有收到过数据"));
+        QStringLiteral("最近一次入站数据距今的毫秒数；离线后保留最后一次数值，-- 表示还未收到过数据"));
     left->addWidget(linkHealthTable_);
 
     // ---- 工具：捕获波形 / 日常点检 / 报文诊断 ----
@@ -1409,15 +1443,19 @@ QWidget* MainWindow::createMonitorPage()
 
     // 左栏内容较多：放进滚动区，小屏幕/低分辨率下也不会挤掉日志或按钮。
     auto* leftScroll = new QScrollArea();
+    leftScroll->setObjectName(QStringLiteral("monitorLeftScroll"));
+    leftScroll->setFrameShape(QFrame::NoFrame);
     leftScroll->setWidgetResizable(true);
     leftScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    leftScroll->setFixedWidth(340);
+    leftScroll->setFixedWidth(360);
     auto* leftWidget = new QWidget();
+    leftWidget->setObjectName(QStringLiteral("monitorLeftPanel"));
     leftWidget->setLayout(left);
     leftScroll->setWidget(leftWidget);
 
     // ---- 右侧：设备 Faceplate（身份/地址/状态）+ 实时波形 ----
     waveform_ = new WaveformView();
+    waveform_->setObjectName(QStringLiteral("waveformView"));
     waveform_->setWindowSeconds(kWindowSeconds);
     waveform_->setToolTip(QStringLiteral(
         "实时波形：滚轮缩放；左键放置 A 游标，右键放置 B 游标，双击清除游标。"));
@@ -1442,12 +1480,14 @@ QWidget* MainWindow::createMonitorPage()
     faceplateLayout->addWidget(faceplateState_);
 
     auto* right = new QVBoxLayout();
-    right->setSpacing(8);
+    right->setContentsMargins(0, 0, 0, 0);
+    right->setSpacing(10);
     right->addWidget(faceplate);
     right->addWidget(waveform_, 1);
 
-    root->setContentsMargins(10, 10, 10, 10);
-    root->setSpacing(10);
+    // 左栏与右侧波形之间保留明确间距，避免高 DPI/小窗口下贴靠或重叠。
+    root->setContentsMargins(12, 10, 12, 10);
+    root->setSpacing(16);
     root->addWidget(leftScroll);
     root->addLayout(right, 1);
 
@@ -1542,11 +1582,21 @@ void MainWindow::onDeviceConnectionChanged(const QString& id, const QString& lin
                      connected ? QStringLiteral("成功") : QStringLiteral("已断开"), detail);
     }
 
-    // 主链路断开才清空波形；辅助链路断开不影响主链路采集。
-    const bool isMain = linkId == manager_->mainLinkId(id);
-    if (!connected && isMain) {
+    // 任一条链路断开都清掉它未消费的环形缓冲，避免重连后读到旧连接的残留帧。
+    if (!connected) {
+        if (service::DeviceService* service = manager_->link(id, linkId)) {
+            if (service->ring() != nullptr)
+                service->ring()->clear();
+        }
+    }
+
+    // 当前选中链路断开：清空右侧波形与捕获缓冲；重连后由新数据重新触发刷新。
+    const bool selectedLink = (id == currentDeviceId_ && linkId == currentLinkId_);
+    if (!connected && selectedLink) {
         waveform_->clearData();
         resetCapture();
+        pointsAdded_ = 0;
+        pointsLastSecond_ = 0;
     }
 
     if (id == currentDeviceId_)
@@ -1897,16 +1947,17 @@ void MainWindow::onDeviceSelected(int row)
     populateLinkCombo(id);
     applySpecToControls(id);
 
-    // 切换设备后波形从零开始（时间轴/通道数都可能不同）。
+    // 切换设备后波形从零开始（时间轴/通道数都可能不同），波形数据源为当前选中链路。
     waveform_->clearData();
-    applyChannelLimits(manager_->device(id));
+    applyChannelLimits(manager_->link(id, currentLinkId_));
     resetCapture();
-    pointsLastSecond_ = pointsAdded_; // 采样率统计从 0 重新开始
+    pointsAdded_ = 0;
+    pointsLastSecond_ = 0;
     if (testPage_ != nullptr)
         testPage_->setDevice(manager_, id);
     if (probePage_ != nullptr)
         probePage_->setDevice(manager_->device(id));
-    if (service::DeviceService* device = manager_->device(id))
+    if (service::DeviceService* device = manager_->link(id, currentLinkId_))
         device->setHexLogging(hexLogging_);
 
     const service::DeviceService* device = manager_->link(id, currentLinkId_);
@@ -2151,10 +2202,10 @@ void MainWindow::toggleWaveformCapture()
         return;
     }
 
-    service::DeviceService* device = currentDevice();
+    service::DeviceService* device = currentLink();
     if (device == nullptr || !device->isConnected()) {
-        appendLog(QStringLiteral("请先连接设备再捕获原始波形"));
-        captureLabel_->setText(QStringLiteral("设备未连接"));
+        appendLog(QStringLiteral("请先连接当前链路再捕获原始波形"));
+        captureLabel_->setText(QStringLiteral("当前链路未连接"));
         return;
     }
 
@@ -2618,7 +2669,10 @@ void MainWindow::showDiscoveryResults()
 // =============================================================================
 void MainWindow::onTick()
 {
-    service::DeviceService* device = currentDevice();
+    // 波形跟随当前选中链路：串口链路（含辅助串口）断开重连后也能继续刷新。
+    service::DeviceService* device = currentLink();
+    if (device == nullptr)
+        device = currentDevice();
     if (device == nullptr)
         return;
 
@@ -2684,35 +2738,20 @@ void MainWindow::onTick()
 // =============================================================================
 void MainWindow::updateStatsLabel()
 {
-    service::DeviceService* device = currentDevice();
+    service::DeviceService* device = currentLink();
+    if (device == nullptr)
+        device = currentDevice();
     if (device == nullptr) {
         statsLabel_->setText(QStringLiteral("暂无设备"));
         return;
     }
-    service::DeviceService* selected = currentLink();
-    if (selected == nullptr)
-        selected = device;
 
-    if (!selected->isConnected()) {
-        statsLabel_->setText(selected == device
-            ? QStringLiteral("未连接：点击上方“连接”后显示实时采样率与统计")
-            : QStringLiteral("当前辅助链路未连接：点击上方“连接”后显示链路统计"));
+    if (!device->isConnected()) {
+        statsLabel_->setText(QStringLiteral("未连接：点击上方“连接”后显示实时采样率与统计"));
         return;
     }
 
-    const auto& stats = selected->stats();
-    if (selected != device) {
-        // 辅助链路只做命令/测量，不参与波形与采样率统计。
-        pointsLastSecond_ = pointsAdded_;
-        statsLabel_->setText(
-            QStringLiteral("当前链路: %1（辅助链路）\n数据帧: %2\nCRC 错误: %3\n丢块: %4\n接收: %5 KB\n波形与采样率仅显示主链路")
-                .arg(currentLinkId_)
-                .arg(stats.frames)
-                .arg(stats.crcErrors)
-                .arg(stats.dropped)
-                .arg(stats.bytes / 1024.0, 0, 'f', 1));
-        return;
-    }
+    const auto& stats = device->stats();
 
     // 两次刷新之间的新增点数差 ≈ 最近 1 秒的采样点数。
     const std::uint64_t rate = pointsAdded_ - pointsLastSecond_;
@@ -2770,9 +2809,24 @@ void MainWindow::refreshLinkHealth()
                             : QStringLiteral("%1 · %2")
                                   .arg(health.protocol, linkAddressText(linkSpec)));
         setText(row, 2, health.connected ? QStringLiteral("在线") : QStringLiteral("离线"));
-        setText(row, 3, health.lastInboundAgeMs < 0
-                       ? QStringLiteral("--")
-                       : QStringLiteral("%1 ms").arg(health.lastInboundAgeMs));
+        // 在线时刷新最近入站延迟；离线后沿用最后一次在线数值，不再随每秒刷新增长。
+        const QString latencyKey = health.deviceId + QLatin1Char('/') + health.linkId;
+        QString latencyText;
+        if (health.connected) {
+            if (health.lastInboundAgeMs >= 0) {
+                linkLastLatency_.insert(latencyKey, health.lastInboundAgeMs);
+                latencyText = QStringLiteral("%1 ms").arg(health.lastInboundAgeMs);
+            } else {
+                linkLastLatency_.remove(latencyKey);
+                latencyText = QStringLiteral("--");
+            }
+        } else {
+            const auto it = linkLastLatency_.constFind(latencyKey);
+            latencyText = it == linkLastLatency_.constEnd()
+                ? QStringLiteral("--")
+                : QStringLiteral("%1 ms").arg(it.value());
+        }
+        setText(row, 3, latencyText);
         setText(row, 4, QString::number(health.frames));
 
         if (QTableWidgetItem* status = linkHealthTable_->item(row, 2)) {

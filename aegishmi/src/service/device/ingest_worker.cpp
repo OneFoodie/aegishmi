@@ -206,6 +206,12 @@ void IngestWorker::onScpiMeasurement(double value, double scale)
 void IngestWorker::resetSession()
 {
     modbusStartMs_ = 0;
+    // 新连接从干净状态开始：清掉上次连接残留的半帧缓冲与统计，
+    // 避免重连后解码器卡在旧半包上或界面继续显示旧连接的帧数。
+    codec_.reset();
+    stats_ = DeviceStats{};
+    lastStatsPublishMs_ = 0;
+    publishStats();
 }
 
 // =============================================================================
